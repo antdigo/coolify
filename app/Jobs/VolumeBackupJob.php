@@ -321,9 +321,12 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
             if (! $streamToS3 && $s3Uploaded && $this->backup->disable_local_backup) {
                 try {
-                    deleteBackupsLocally($backupLocation, $server, throwError: true);
-                    $localStorageDeleted = true;
+                    VolumeBackupRecoveryJob::finishStagedDelivery($this->execution);
+                    $localStorageDeleted = $this->execution->local_storage_deleted;
+                    $s3CleanupPending = $this->execution->s3_cleanup_pending;
                 } catch (Throwable $exception) {
+                    $s3CleanupPending = true;
+                    VolumeBackupRecoveryJob::dispatch($this->execution);
                     $warning = 'Storage upload succeeded, but the local archive could not be deleted: '.$exception->getMessage();
                 }
             }
@@ -1092,7 +1095,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         );
 
         $this->backup->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)
-            ->where('local_storage_deleted', true)
+            ->where('status', '!=', 'running')->where('local_storage_deleted', true)
             ->where('stop_recovery_pending', false)
             ->where('s3_cleanup_pending', false)
             ->withoutLiveS3Copies()

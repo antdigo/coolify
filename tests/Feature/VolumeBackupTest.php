@@ -720,6 +720,34 @@ it('cleans up failed and fully deleted volume backup execution records', functio
         ->and($deleted->fresh())->toBeNull();
 });
 
+it('preserves retired archive entries when their state could not be removed', function (string $cleanup, string $status) {
+    InstanceSettings::unguarded(fn () => InstanceSettings::create(['id' => 0]));
+    $team = Team::factory()->create();
+    signInForVolumeBackups($this, $team);
+    [$application, $volume] = createVolumeBackupApplication($team);
+    $backup = $volume->scheduledBackups()->create(['team_id' => $team->id, 'frequency' => 'daily']);
+    $retired = $backup->executions()->create([
+        'status' => $status, 'archive_period' => 'weekly-test',
+        'local_storage_deleted' => $status === 'success',
+    ]);
+    $state = '.streams/'.$retired->uuid.'/archive.snar';
+    fakeRemoteProcesses([
+        '*'.$state.'*' => Process::result(errorOutput: 'SSH connection failed', exitCode: 255),
+        '*' => '',
+    ]);
+    $component = Livewire::test(VolumeBackups::class, ['storage' => $volume, 'resource' => $application]);
+
+    $component->call($cleanup)->assertDispatched('error');
+    expect($retired->fresh())->not->toBeNull();
+
+    fakeRemoteProcesses([]);
+    $component->call($cleanup)->assertDispatched('success');
+    expect($retired->fresh())->toBeNull();
+})->with([
+    'failed' => ['cleanupFailed', 'failed'],
+    'deleted' => ['cleanupDeleted', 'success'],
+]);
+
 it('deletes an individual volume backup archive and execution', function () {
     InstanceSettings::unguarded(fn () => InstanceSettings::create(['id' => 0]));
     Process::fake();
@@ -2202,7 +2230,7 @@ it('removes retained S3 archives from the storage recorded on each execution', f
         ->and($newExecution->fresh()->s3_storage_deleted)->toBeFalse();
 });
 
-it('does not query execution history when local retention is unlimited', function () {
+it('queries only bounded retired archive state when local retention is unlimited', function () {
     $team = Team::factory()->create();
     [$application, $volume, $server] = createVolumeBackupApplication($team);
     $backup = $volume->scheduledBackups()->create([
@@ -2229,7 +2257,8 @@ it('does not query execution history when local retention is unlimited', functio
         ->filter(fn (array $query): bool => str_contains($query['query'], 'scheduled_volume_backup_executions'))
         ->filter(fn (array $query): bool => str_starts_with(strtolower(ltrim($query['query'])), 'select'));
 
-    expect($executionQueries)->toBeEmpty();
+    expect($executionQueries)->toHaveCount(1)
+        ->and($executionQueries->first()['query'])->toContain('archive_period', 'local_storage_deleted', 'limit 100');
 });
 
 it('keeps a successful backup successful when retention cleanup fails', function () {

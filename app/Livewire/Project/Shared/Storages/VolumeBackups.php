@@ -15,6 +15,7 @@ use App\Models\Service;
 use App\Traits\ListensToTeamChannel;
 use App\Traits\PreparesBackupDownloads;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Routing\Redirector;
@@ -310,7 +311,7 @@ class VolumeBackups extends Component
     {
         $this->authorize('delete', $this->resource);
 
-        $deletedCount = $this->backup?->executions()
+        $retired = $this->backup?->executions()
             ->where(fn ($query) => $query->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)
                 ->orWhereNull('snapshot_id'))
             ->where('local_prune_pending', false)
@@ -321,8 +322,11 @@ class VolumeBackups extends Component
             ->where(fn ($query) => $query
                 ->whereNull('filename')
                 ->orWhere('local_storage_deleted', true))
-            ->withoutRetainedDifferentials()
-            ->delete() ?? 0;
+            ->withoutLiveS3Copies()
+            ->withoutRetainedDifferentials();
+        if (($deletedCount = $this->forgetRetiredHistory($retired)) === null) {
+            return;
+        }
 
         $this->dispatch(
             $deletedCount > 0 ? 'success' : 'info',
@@ -334,7 +338,7 @@ class VolumeBackups extends Component
     {
         $this->authorize('delete', $this->resource);
 
-        $deletedCount = $this->backup?->executions()
+        $retired = $this->backup?->executions()
             ->where('status', '!=', 'running')
             ->where('local_prune_pending', false)
             ->whereDoesntHave('s3Replicas', fn ($query) => $query->where('prune_pending', true)
@@ -347,13 +351,32 @@ class VolumeBackups extends Component
                 ->orWhereNull('s3_uploaded')
                 ->orWhere('s3_uploaded', false))
             ->withoutLiveS3Copies()
-            ->withoutRetainedDifferentials()
-            ->delete() ?? 0;
+            ->withoutRetainedDifferentials();
+        if (($deletedCount = $this->forgetRetiredHistory($retired)) === null) {
+            return;
+        }
 
         $this->dispatch(
             $deletedCount > 0 ? 'success' : 'info',
             $deletedCount > 0 ? "Cleaned up {$deletedCount} deleted backup entries." : 'No deleted backup entries found.',
         );
+    }
+
+    private function forgetRetiredHistory(?HasMany $retired): ?int
+    {
+        if (! $retired) {
+            return 0;
+        }
+
+        try {
+            PruneVolumeBackups::clearRetiredArchiveState($retired, $this->backup->server());
+
+            return $retired->delete();
+        } catch (Throwable $exception) {
+            $this->dispatch('error', 'Could not clean up backup history: '.$exception->getMessage());
+
+            return null;
+        }
     }
 
     public function retryRecovery(int $executionId): void

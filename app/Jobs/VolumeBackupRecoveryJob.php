@@ -165,20 +165,27 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         return $failure;
     }
 
-    private static function finishStagedDelivery(ScheduledVolumeBackupExecution $execution): void
+    private static function stagedRemovalPending(ScheduledVolumeBackupExecution $execution): bool
     {
-        if ($execution->archive_streamed !== false || $execution->s3_uploaded !== true || $execution->s3_storage_deleted) {
+        return $execution->archive_streamed === false
+            && $execution->s3_uploaded === true && ! $execution->s3_storage_deleted
+            && ! $execution->local_storage_deleted && filled($execution->filename)
+            && $execution->scheduledVolumeBackup?->disable_local_backup;
+    }
+
+    public static function finishStagedDelivery(ScheduledVolumeBackupExecution $execution): void
+    {
+        if ($execution->archive_streamed !== false || $execution->s3_uploaded !== true) {
             return;
         }
 
-        $backup = $execution->scheduledVolumeBackup;
-        if ($backup?->disable_local_backup && ! $execution->local_storage_deleted && filled($execution->filename)) {
+        if (self::stagedRemovalPending($execution)) {
             $execution->update(['s3_cleanup_pending' => true]);
-            $server = $backup->server() ?? throw new RuntimeException('The server holding the staged archive is unavailable.');
+            $server = $execution->scheduledVolumeBackup?->server() ?? throw new RuntimeException('The server holding the staged archive is unavailable.');
             deleteBackupsLocally($execution->filename, $server, throwError: true);
             $execution->local_storage_deleted = true;
         }
-        if (! $execution->source_incomplete && ! $execution->stop_recovery_pending) {
+        if (! $execution->s3_storage_deleted && ! $execution->source_incomplete && ! $execution->stop_recovery_pending) {
             $execution->message = null;
         }
         $execution->update(['s3_cleanup_pending' => false]);
@@ -216,7 +223,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         $backup = $execution->scheduledVolumeBackup;
         if ($complete) {
             $delivery->complete($occurrence->uuid, $occurrence->claim_token);
-            $backup?->team?->notify(new BackupSuccess($backup, $execution->message));
+            $backup?->team?->notify(new BackupSuccess($backup, $execution->message, $execution->s3_uploaded !== true));
         } else {
             $delivery->fail($occurrence->uuid, $occurrence->claim_token);
             $backup?->team?->notify(new BackupFailed($backup, $execution->message ?? 'No uploaded archive could be confirmed.'));
@@ -374,7 +381,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         if ($replicas->isEmpty()) {
             $execution->refreshS3Summary();
             if ($execution->s3_uploaded === true) {
-                $execution->update(['s3_cleanup_pending' => false]);
+                $execution->update(['s3_cleanup_pending' => self::stagedRemovalPending($execution)]);
 
                 return;
             }
@@ -428,7 +435,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             throw $failure;
         }
 
-        $execution->update(['s3_cleanup_pending' => false]);
+        $execution->update(['s3_cleanup_pending' => self::stagedRemovalPending($execution)]);
     }
 
     private static function recoverStreamedArchive(ScheduledVolumeBackupExecution $execution, Collection $replicas): void

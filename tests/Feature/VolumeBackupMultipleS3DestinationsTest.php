@@ -496,8 +496,58 @@ it('rechecks a multipart commit that is still becoming visible after the worker 
         ->and($replica->refresh()->s3_uploaded)->toBeTrue();
 });
 
-it('settles the scheduled occurrence when a streamed archive is checked after the worker stops', function (bool $committed, bool $claimExpired) {
+it('preserves deferred stage cleanup across an interruption at the database write', function () {
     [$backup, $storage] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $storage->update(['endpoint' => 'https://8.8.8.8/storage/v1/s3']);
+    $execution = $backup->executions()->create([
+        'filename' => '/data/coolify/backups/staged.tar.gz', 'archive_streamed' => false,
+        'local_storage_deleted' => false, 'status' => 'success', 's3_cleanup_pending' => true, 'size' => 128,
+    ]);
+    $replica = $execution->s3Replicas()->create([
+        's3_storage_id' => $storage->id, 'object_path' => '/data/coolify/backups/staged-copy.tar.gz',
+    ]);
+    $key = ltrim($replica->object_path, '/');
+    $disk = fakeMultiDestinationS3Disks();
+    $client = fakeMultiDestinationS3Client();
+    $disk->shouldReceive('getClient')->andReturn($client);
+    $client->shouldReceive('listObjectsV2')->once()
+        ->with(['Bucket' => $storage->bucket, 'Prefix' => $key, 'MaxKeys' => 1])
+        ->andReturn(new Result(['Contents' => [['Key' => $key, 'Size' => 128]]]));
+    fakeRemoteProcesses([]);
+    Event::listen('eloquent.updated: '.ScheduledVolumeBackupExecution::class, function ($receipt) {
+        if ($receipt->wasChanged('s3_cleanup_pending') && ! $receipt->s3_cleanup_pending && ! $receipt->local_storage_deleted) {
+            throw new RuntimeException('Worker interrupted after persisting the receipt.');
+        }
+    });
+
+    VolumeBackupRecoveryJob::recoverWithBounds($execution);
+
+    expect($replica->refresh()->s3_uploaded)->toBeTrue();
+    $execution->refresh();
+    expect($execution->s3_cleanup_pending || $execution->local_storage_deleted)->toBeTrue();
+});
+
+it('keeps the staged archive when all confirmed remote copies have expired', function () {
+    [$backup, $storage] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $execution = $backup->executions()->create([
+        'filename' => '/data/coolify/backups/staged.tar.gz', 'archive_streamed' => false,
+        'status' => 'success', 's3_cleanup_pending' => true, 'size' => 128,
+        's3_uploaded' => true, 's3_storage_deleted' => true,
+    ]);
+    $execution->s3Replicas()->create([
+        's3_storage_id' => $storage->id, 's3_uploaded' => true, 's3_storage_deleted' => true,
+    ]);
+    fakeRemoteProcesses([]);
+
+    VolumeBackupRecoveryJob::recoverWithBounds($execution);
+
+    expect($execution->refresh()->s3_cleanup_pending)->toBeFalse()
+        ->and($execution->local_storage_deleted)->toBeFalse();
+    Process::assertNothingRan();
+});
+
+it('settles the scheduled occurrence when a streamed archive is checked after the worker stops', function (bool $committed, bool $claimExpired, bool $partial) {
+    [$backup, $storage, $other] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     $backup->team->discordNotificationSettings()->update(['discord_enabled' => true, 'backup_failure_discord_notifications' => true]);
     $occurrence = ScheduledJobDelivery::create([
         'schedule_key' => "scheduled-volume-backup:{$backup->id}", 'scheduled_for' => now(),
@@ -512,6 +562,12 @@ it('settles the scheduled occurrence when a streamed archive is checked after th
     $replica = $execution->s3Replicas()->create([
         's3_storage_id' => $storage->id, 'object_path' => '/data/coolify/backups/recover-1.tar.gz',
     ]);
+    if ($partial) {
+        $execution->s3Replicas()->create([
+            's3_storage_id' => $other->id, 'object_path' => '/data/coolify/backups/recover-2.tar.gz',
+            's3_uploaded' => false, 's3_storage_deleted' => true,
+        ]);
+    }
     $key = ltrim($replica->object_path, '/');
     $disk = fakeMultiDestinationS3Disks();
     $client = fakeMultiDestinationS3Client();
@@ -535,7 +591,7 @@ it('settles the scheduled occurrence when a streamed archive is checked after th
     if ($committed) {
         $this->assertModelMissing($occurrence);
         expect($execution->refresh()->status)->toBe('success')->and($replica->refresh()->s3_uploaded)->toBeTrue();
-        Notification::assertSentTo($backup->team, BackupSuccess::class);
+        Notification::assertSentTo($backup->team, BackupSuccess::class, fn ($note) => $note->toWebhook()['upload_failed'] === $partial);
     } else {
         expect($occurrence->refresh()->status)->toBe('failed')
             ->and($execution->refresh()->status)->toBe('failed')
@@ -543,9 +599,10 @@ it('settles the scheduled occurrence when a streamed archive is checked after th
         Notification::assertSentTo($backup->team, BackupFailed::class);
     }
 })->with([
-    'committed' => [true, false],
-    'committed after the ledger expired' => [true, true],
-    'missing' => [false, false],
+    'committed' => [true, false, false],
+    'partially committed' => [true, false, true],
+    'committed after the ledger expired' => [true, true, false],
+    'missing' => [false, false, false],
 ]);
 
 it('can retry archive reconciliation after a source server disconnects', function () {
@@ -1143,7 +1200,7 @@ it('clears leftover tar state when the last copies of an expired differential ar
     Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), '.streams/'.$base->uuid.'/archive.snar'));
 });
 
-it('retries retired tar state cleanup after the archive has already expired', function () {
+it('retries retired tar state cleanup after the archive has already expired', function (bool $disableRetention) {
     [$backup, , , $server] = createMultiDestinationVolumeBackup([
         'save_s3' => false, 'retention_amount_locally' => 1, 'retention_days_locally' => 0,
     ]);
@@ -1169,12 +1226,16 @@ it('retries retired tar state cleanup after the archive has already expired', fu
         ->toThrow(RuntimeException::class, 'SSH connection failed');
     expect($old->refresh()->local_storage_deleted)->toBeTrue();
 
+    if ($disableRetention) {
+        $backup->update(['retention_amount_locally' => 0, 'retention_max_storage_locally' => 0]);
+    }
+
     fakeRemoteProcesses([]);
     $prune->handle($backup, $server, 'volume-backup-test', time() + 30, includeSnapshots: false);
 
     Process::assertRanTimes(fn ($process) => str_contains(remoteProcessScript($process), $state), 2);
     Process::assertRanTimes(fn ($process) => str_contains(remoteProcessScript($process), $old->filename));
-});
+})->with(['retention enabled' => [false], 'retention disabled' => [true]]);
 
 it('keeps the retiring full archive receipt while a replica may still commit', function () {
     [$backup, $first, $second, $server] = createMultiDestinationVolumeBackup([

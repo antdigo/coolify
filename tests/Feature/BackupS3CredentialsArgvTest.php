@@ -2,6 +2,7 @@
 
 use App\Jobs\DatabaseBackupJob;
 use App\Jobs\VolumeBackupJob;
+use App\Jobs\VolumeBackupRecoveryJob;
 use App\Models\Application;
 use App\Models\Environment;
 use App\Models\InstanceSettings;
@@ -17,6 +18,7 @@ use App\Models\Team;
 use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Storage;
 use Symfony\Component\Process\Process as SymfonyProcess;
@@ -77,11 +79,16 @@ function s3ArgvTestSetup(string $sshUser): array
  *
  * @return Collection<int, array{command: string, input: ?string}>
  */
-function s3ArgvTestFakeSsh(): Collection
+function s3ArgvTestFakeSsh(bool $failLocalDelete = false): Collection
 {
     $processes = collect();
-    Process::fake(function ($process) use ($processes) {
+    Process::fake(function ($process) use ($processes, $failLocalDelete) {
         $processes->push(['command' => $process->command, 'input' => $process->input]);
+        $script = remoteProcessScript($process);
+        if ($failLocalDelete && str_contains($script, "rm -f '/data/coolify/backups/")) {
+            return Process::result(errorOutput: 'SSH connection failed', exitCode: 255);
+        }
+
         $output = match (true) {
             str_contains(remoteProcessScript($process), 'du -b') => '128',
             str_contains(remoteProcessScript($process), 'mc pipe') => '128',
@@ -322,7 +329,7 @@ it('uploads a database backup with curl and a presigned URL when the endpoint ha
     s3ArgvTestAssertCurlUpload($processes, $execution->filename, $sshUser !== 'root');
 })->with(['root', 'deploy']);
 
-it('writes a local archive and uploads it with curl when a volume backup endpoint has a path', function () {
+it('writes a local archive and uploads it with curl when a volume backup endpoint has a path', function (bool $failLocalDelete) {
     [$team, $server, $storage] = s3ArgvTestSetup('root');
     $storage->update(['endpoint' => 'https://8.8.8.8/storage/v1/s3']);
     $destination = StandaloneDocker::where('server_id', $server->id)->firstOrFail();
@@ -345,13 +352,22 @@ it('writes a local archive and uploads it with curl when a volume backup endpoin
         'disable_local_backup' => true,
         's3_storage_id' => $storage->id,
     ]);
-    $processes = s3ArgvTestFakeSsh();
+    Bus::fake([VolumeBackupRecoveryJob::class]);
+    $processes = s3ArgvTestFakeSsh($failLocalDelete);
 
     (new VolumeBackupJob($backup))->handle();
 
     $execution = ScheduledVolumeBackupExecution::query()->sole();
     expect($execution->status)->toBe('success')
         ->and($execution->s3_uploaded)->toBeTrue()
-        ->and($execution->local_storage_deleted)->toBeTrue();
+        ->and($execution->local_storage_deleted)->toBe(! $failLocalDelete)
+        ->and($execution->s3_cleanup_pending)->toBe($failLocalDelete);
     s3ArgvTestAssertCurlUpload($processes, $execution->filename, false, $execution->s3Replicas()->sole()->object_path);
-});
+    if ($failLocalDelete) {
+        Bus::assertDispatched(VolumeBackupRecoveryJob::class);
+        s3ArgvTestFakeSsh();
+        VolumeBackupRecoveryJob::recoverWithBounds($execution);
+        expect($execution->refresh()->s3_cleanup_pending)->toBeFalse()
+            ->and($execution->local_storage_deleted)->toBeTrue();
+    }
+})->with(['cleanup succeeds' => [false], 'cleanup needs a retry' => [true]]);

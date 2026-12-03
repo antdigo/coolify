@@ -8,6 +8,7 @@ use App\Models\ScheduledVolumeBackup;
 use App\Models\ScheduledVolumeBackupExecution;
 use App\Models\Server;
 use App\Models\VolumeBackupS3Replica;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
@@ -153,19 +154,28 @@ class PruneVolumeBackups
             }
         }
 
-        if ($server && ($local || $remote)) {
-            // Include rows left by an earlier cleanup failure before their execution history is removed.
-            $backup->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)->where('status', '!=', 'running')
-                ->when($executionId !== null, fn ($query) => $query->whereKey($executionId))
-                ->where(fn ($query) => $query->whereNotNull('archive_period')->orWhere('archive_streamed', true))
-                ->where('s3_cleanup_pending', false)->where('stop_recovery_pending', false)
-                ->where('local_storage_deleted', true)->withoutLiveS3Copies()->withoutRetainedDifferentials()
-                ->reorder()->chunkById(100, fn (Collection $retired) => VolumeBackupRecoveryJob::clearStreamState($retired, $server, removeBase: true, throwError: true));
-        }
+        $retired = $backup->executions()
+            ->when($executionId !== null, fn ($query) => $query->whereKey($executionId))
+            ->where('local_storage_deleted', true);
+        self::clearRetiredArchiveState($retired, $server);
 
         if ($errors !== []) {
             throw new RuntimeException(implode(' ', array_unique($errors)));
         }
+    }
+
+    /** @param  HasMany<ScheduledVolumeBackupExecution, ScheduledVolumeBackup>  $retired */
+    public static function clearRetiredArchiveState(HasMany $retired, ?Server $server): void
+    {
+        (clone $retired)->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)->where('status', '!=', 'running')
+            ->where(fn ($query) => $query->whereNotNull('archive_period')->orWhere('archive_streamed', true))
+            ->where('s3_cleanup_pending', false)->where('stop_recovery_pending', false)
+            ->withoutLiveS3Copies()->withoutRetainedDifferentials()
+            ->reorder()->chunkById(100, function (Collection $archives) use ($server): void {
+                VolumeBackupRecoveryJob::clearStreamState($archives,
+                    $server ?? throw new RuntimeException('The server holding the backup state is unavailable.'),
+                    removeBase: true, throwError: true);
+            });
     }
 
     private function archiveLocations(ScheduledVolumeBackup $backup, bool $local, bool $remote, bool $explicit, ?int $executionId): array
