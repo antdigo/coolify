@@ -29,16 +29,20 @@
         <x-callout type="warning" title="File-level consistency">
             Backups made while the application writes to this storage can be inconsistent. Stopping containers
             improves consistency and briefly interrupts the application.
-            <div class="mt-3">
-                <x-forms.checkbox id="keepContainersRunning" label="Keep containers running" live
-                    :checked="$keepContainersRunning" canGate="manageBackups" :canResource="$resource" />
-            </div>
+            @if ($fullBackupFrequency === 'every_run')
+                <div class="mt-3">
+                    <x-forms.checkbox id="keepContainersRunning" label="Keep containers running" live
+                        :checked="$keepContainersRunning" canGate="manageBackups" :canResource="$resource" />
+                </div>
+            @else
+                <p class="mt-2">Differential backup schedules keep containers running.</p>
+            @endif
         </x-callout>
 
         <div class="mt-4 max-w-md">
             <x-forms.listbox id="fullBackupFrequency" label="Full backup frequency" live onChange="instantSave"
                 canGate="manageBackups" :canResource="$resource"
-                helper="Every run creates a full archive. For weekly, monthly or one-time full backups, runs between full backups save only changed data."
+                helper="Every run creates a full archive. For weekly, monthly or one-time full backups, runs between full backups save files changed since the full archive."
                 :options="[
                     ['value' => 'every_run', 'label' => 'Every run'],
                     ['value' => 'weekly', 'label' => 'Weekly'],

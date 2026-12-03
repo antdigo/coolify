@@ -186,7 +186,7 @@ class StorageBackups implements ChildRecords
         $properties['full_backup_frequency'] += [
             'enum' => ScheduledVolumeBackup::FULL_BACKUP_FREQUENCIES,
             'default' => 'every_run',
-            'description' => 'Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data. This setting takes precedence over backup_mode.',
+            'description' => 'Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials. This setting takes precedence over backup_mode.',
         ];
         ksort($properties);
 

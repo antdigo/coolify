@@ -468,7 +468,7 @@ class VolumeBackups extends Component
 
     public function render()
     {
-        $executions = $this->backup?->executions()->with('s3Replicas.s3')->paginate($this->perPage);
+        $executions = $this->backup?->executions()->with(['s3Replicas.s3', 'archiveBase.s3Replicas'])->paginate($this->perPage);
 
         return view('livewire.project.shared.storages.volume-backups', [
             'executions' => $executions ?? collect(),

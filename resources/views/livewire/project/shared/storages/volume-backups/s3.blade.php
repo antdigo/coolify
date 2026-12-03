@@ -16,7 +16,7 @@
     </x-application.settings-section>
 @else
     <x-application.settings-section :title="$incremental ? 'Remote storage' : 'S3 storage'"
-        :description="$incremental ? 'Choose where to store snapshots and whether to keep a local copy.' : 'Choose where remote copies are stored and whether local archives are retained.'">
+        :description="$incremental ? 'Choose where to store the full archive and its differentials.' : 'Choose where remote copies are stored and whether local archives are retained.'">
         <x-slot:actions>
             @if (! $saveToS3)
                 <x-forms.button type="button" wire:click="toggleS3" wire:loading.attr="disabled"

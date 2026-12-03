@@ -1,27 +1,32 @@
-# Incremental volume backups
+# Volume backup frequency
 
-Open **Backups** on the application or service and select its volume or directory. The schedule controls when Coolify runs. **Full backup frequency** controls how subsequent runs share data.
+Open **Backups** on the application or service and select its volume or directory.
 
-| Full backup frequency | What a run saves |
+| Full backup frequency | What Coolify stores |
 | --- | --- |
-| Every run | The usual complete tar archive, with the existing compression, destination, retention and download settings. |
-| Weekly | The first run of each ISO week starts an independent restic repository. Later runs in that week add changed data. |
-| Monthly | The first run of each calendar month starts an independent repository. |
-| Once | Runs share a single repository. Set all retention limits to zero for unlimited history. |
+| Every run | A standard compressed full archive on each run. |
+| Weekly | A full archive on the first successful run of each ISO week. The subsequent runs in that week store files changed since the full archive. |
+| Monthly | A full archive at the start of each calendar month, followed by differential archives. |
+| Once | A full archive followed by differential archives for the same base. A missing base or a changed set of destinations can require a new full archive. |
 
-The API and Project Config accept the same four values in `full_backup_frequency`: `every_run`, `weekly`, `monthly` or `once`. For example, set `"frequency": "daily", "full_backup_frequency": "weekly"` for daily snapshots that share data within each week. An explicit cadence takes precedence over `backup_mode`. Older clients can still send `backup_mode` alone. Omitting both fields selects the standard archive.
+The schedule controls when Coolify runs. Period boundaries use the server timezone. Use `full_backup_frequency` in the API and Project Config with `every_run`, `weekly`, `monthly` or `once`. For example, `"frequency": "daily", "full_backup_frequency": "weekly"` runs once a day. `backup_mode` remains a compatibility selector when the frequency is omitted.
 
-Calendar boundaries use the server timezone. Every restic snapshot describes the full file tree visible to that capture and can be restored by ID. The **Size** column reports the packed data added by the capture. At each location, archives and snapshots share the same count, age and size limits, including after a frequency change. The size limit counts archive files and the actual size of restic data packs in active repositories. Shared packs count once. When the total exceeds the limit, Coolify removes the oldest eligible points and measures the remaining packs after pruning. The size limit preserves the newest complete point and a primary still needed for delivery. These can exceed the configured budget. Repository metadata and provider-side object versions are outside this calculation.
+A differential archive contains complete changed files and directory metadata for removed files. The helper keeps the application running and mounts the source read-only. Files can change during the capture, so use a separate database backup for database consistency. Coolify marks a capture reported as incomplete by tar. It can only use a complete capture as the full archive for later runs.
 
-Choose destinations as for other backups. Local-only schedules write to the server. With a local copy enabled, the server holds the primary repository and copies the snapshot to the selected remote storages. With local copies disabled, the first remote receives the capture directly. Each destination reuses the data in its own repository. Coolify transfers the missing blobs referenced by the requested snapshot and publishes the original snapshot ID after the transfer completes. A failed delivery can be retried from **Executions** using the saved primary. The backup directory follows the same team and volume path as full archives. Each repository below it has a separate identity for the schedule, primary location, and encryption key.
+Each destination needs its own full archive before receiving differentials for that base. With local copies disabled, compatible S3 destinations receive the same tar stream. The storage should grant access to Coolify's backup prefix. The size of an archive is the number of compressed bytes. Retention keeps the full archive at each location while its retained differentials still need it. A storage provider can independently expire the full object, which will also make those differentials unusable. Set the lifecycle to cover the full retention window plus the period in which differentials share that base.
 
-Removing the last destination of a remote-only incremental schedule pauses it. To run it again, select a destination or explicitly enable local backups. Removing a failed destination also releases the primary snapshot for normal retention. Copies already delivered to that destination keep their recorded history.
+## Restore an archive
 
-A mirror needs list, read and write access within the repository prefix. Coolify also needs delete access to enforce retention there. Set the remote count, age and size limits to zero to leave retention to the storage provider. These limits apply to all remote destinations on the schedule.
+For a standalone **Every run** archive, use the usual tar extraction. For a differential, download the **full archive** shown next to it in backup history and the **selected differential**. Extract them in order using GNU tar into a new empty directory outside the live volume.
 
-The helper mounts the source read-only. Keeping containers running allows files to change during a capture. Coolify flags a snapshot if restic reports unreadable files. Use a separate database backup for live database consistency.
+```sh
+tar --extract --gzip --listed-incremental=/dev/null --file="$FULL_ARCHIVE" --directory="$EMPTY_RESTORE_DIRECTORY"
+tar --extract --gzip --listed-incremental=/dev/null --file="$DIFFERENTIAL_ARCHIVE" --directory="$EMPTY_RESTORE_DIRECTORY"
+```
 
-## Recovery
+Each differential is relative to that full archive, so this restore needs two files. GNU tar applies the directory metadata to remove files that disappeared between captures.
+
+## Restore a legacy restic snapshot
 
 Record the **repository path**, **snapshot ID**, **schedule UUID**, destination and instance secret outside the server. Coolify uses its existing `APP_KEY` by default. The schedule UUID is the path segment immediately following `restic/`. An optional `RESTIC_BACKUP_PASSWORD` of at least 32 characters overrides that key. Save the original secret before rotating it. A new secret starts a separate repository.
 

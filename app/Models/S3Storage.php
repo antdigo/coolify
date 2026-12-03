@@ -13,6 +13,7 @@ use App\Support\SftpFilesystemAdapter;
 use App\Support\WebdavFilesystemAdapter;
 use App\Traits\Auditable;
 use App\Traits\HasSafeStringAttribute;
+use Aws\Exception\AwsException;
 use GuzzleHttp\Client;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Casts\Attribute;
@@ -690,6 +691,36 @@ class S3Storage extends BaseModel
             )),
             BackupStorageType::Webdav => $this->webdavFilesystem(),
         };
+    }
+
+    public function backupObjectSize(string $path): ?int
+    {
+        $disk = $this->filesystem();
+        if (! $this->isS3()) {
+            return $disk->fileExists($path) ? $disk->size($path) : null;
+        }
+
+        $key = ltrim($path, '/');
+        $client = $disk->getClient();
+        try {
+            $objects = $client->listObjectsV2(['Bucket' => $this->bucket, 'Prefix' => $key, 'MaxKeys' => 1]);
+            $object = $objects['Contents'][0] ?? [];
+
+            return ($object['Key'] ?? null) === $key ? (int) $object['Size'] : null;
+        } catch (AwsException $listFailure) {
+            if ($listFailure->getStatusCode() !== 403) {
+                throw $listFailure;
+            }
+
+            try {
+                return (int) $client->headObject(['Bucket' => $this->bucket, 'Key' => $key])['ContentLength'];
+            } catch (AwsException $readFailure) {
+                if ($readFailure->getStatusCode() === 404) {
+                    return null;
+                }
+                throw $readFailure;
+            }
+        }
     }
 
     /**

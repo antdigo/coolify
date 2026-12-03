@@ -64,7 +64,7 @@ final class BackupArchiveStream
             size=${size//[[:space:]]/}
             [ "$size" -gt 0 ]
             if [ -n "$state" ]; then
-                printf 'size=%s\n' "$size" >"$state.pending"
+                printf 'size=%s\ncaptured_at=%s\n' "$size" "$(date +%s)" >"$state.pending"
                 mv -f "$state.pending" "$state"
             fi
             for pid in "${keepers[@]}"; do
@@ -88,6 +88,9 @@ final class BackupArchiveStream
                 fi
             done
             workers=()
+            if [ -n "$state" ]; then
+                printf 'done=1\n' >>"$state"
+            fi
 
             printf 'size=%s\n' "$size"
             for receipt in "${receipts[@]}"; do
@@ -107,7 +110,7 @@ final class BackupArchiveStream
     /** @return array<int|string, int> */
     public static function results(string $output): array
     {
-        preg_match_all('/^(size|[0-9]+)=([0-9]+)$/m', $output, $matches, PREG_SET_ORDER);
+        preg_match_all('/^(size|captured_at|checked_at|done|[0-9]+)=([0-9]+)$/m', $output, $matches, PREG_SET_ORDER);
         $results = [];
         foreach ($matches as [, $key, $bytes]) {
             $results[$key] = (int) $bytes;

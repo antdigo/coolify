@@ -4,6 +4,7 @@ namespace App\Jobs;
 
 use App\Actions\Shared\PruneVolumeBackups;
 use App\Actions\Shared\RunIncrementalVolumeBackup;
+use App\Actions\Shared\VolumeArchiveBaseline;
 use App\Events\BackupCreated;
 use App\Helpers\SshMultiplexingHelper;
 use App\Helpers\SshRetryHandler;
@@ -50,6 +51,8 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
     public ?string $archiveExecutionUuid = null;
 
+    public bool $differentialArchive = false;
+
     private bool $remoteOnly = false;
 
     private ?ScheduledVolumeBackupExecution $execution = null;
@@ -60,6 +63,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         if ($retryExecutionId === null && $backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
             $this->remoteOnly = $backup->isRemoteOnlySnapshot();
             $this->incrementalExecutionUuid = new_public_id();
+            $this->differentialArchive = true;
         } elseif ($retryExecutionId === null) {
             $this->archiveExecutionUuid = new_public_id();
         }
@@ -115,7 +119,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             $message = $missingDestination ? ScheduledVolumeBackup::MISSING_REMOTE_DESTINATION : 'The backup settings changed after this run was queued.';
             $this->backup->executions()->create([
                 'uuid' => $this->incrementalExecutionUuid ?? $this->archiveExecutionUuid,
-                'backup_mode' => $queuedIncremental ? ScheduledVolumeBackup::MODE_INCREMENTAL : ScheduledVolumeBackup::MODE_FULL,
+                'backup_mode' => $queuedIncremental && ! $this->differentialArchive ? ScheduledVolumeBackup::MODE_INCREMENTAL : ScheduledVolumeBackup::MODE_FULL,
                 'local_storage_deleted' => true,
                 'status' => 'failed', 'message' => $message, 'finished_at' => now(),
             ]);
@@ -126,27 +130,39 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
         $backupDirectory = backup_dir().'/volumes/'.str($team->name)->slug().'-'.$team->id.'/'.$target->uuid;
         $destinations = $this->backup->save_s3 ? $this->backup->selectedS3Storages() : collect();
-        if ($queuedIncremental || $this->retryExecutionId !== null) {
+        if (($queuedIncremental && ! $this->differentialArchive) || $this->retryExecutionId !== null) {
             $this->handleIncremental($server, $team, $backupDirectory, $destinations);
 
             return;
         }
 
+        $period = $this->differentialArchive ? VolumeArchiveBaseline::period($this->backup, $server) : null;
+        [$base, $captureDestinations] = $period === null
+            ? [null, $destinations]
+            : VolumeArchiveBaseline::select($this->backup, $server, $period, $destinations);
         $this->execution = $this->backup->executions()->create([
-            'uuid' => $this->archiveExecutionUuid,
-            's3_storage_id' => $destinations->first()?->id,
+            'uuid' => $this->archiveExecutionUuid ?? $this->incrementalExecutionUuid,
+            's3_storage_id' => $captureDestinations->first()?->id,
+            'archive_period' => $period,
+            'archive_base_id' => $base?->id,
         ]);
         // The cURL fallback needs a known file size before it can upload.
-        $streamToS3 = $this->backup->disable_local_backup && $destinations->isNotEmpty()
-            && $destinations->every(fn (S3Storage $storage) => $storage->isS3() && ! $storage->usesCurlTransfer());
-        $streamToMultiple = $streamToS3 && $destinations->count() > 1;
+        $streamToS3 = $this->backup->disable_local_backup && $captureDestinations->isNotEmpty()
+            && $captureDestinations->every(fn (S3Storage $storage) => $storage->isS3() && ! $storage->usesCurlTransfer());
+        $streamToMultiple = $streamToS3 && ($this->differentialArchive || $captureDestinations->count() > 1);
         $archiveName = str($this->backup->targetType())->lower().'-'.str($this->backup->targetName())->slug().'-'.Carbon::now()->timestamp;
-        $backupLocation = $backupDirectory.'/'.$archiveName.($streamToMultiple ? '-'.$this->execution->uuid : '').'.tar.gz';
+        $backupLocation = $backupDirectory.'/'.$archiveName.($streamToMultiple || $period !== null ? '-'.$this->execution->uuid : '').'.tar.gz';
         $this->execution->update(['filename' => $backupLocation]);
         $streamPaths = [];
         foreach ($destinations as $s3) {
             $replica = ['s3_storage_id' => $s3->id];
-            if ($streamToMultiple) {
+            if (! $captureDestinations->contains('id', $s3->id)) {
+                $replica += [
+                    's3_uploaded' => false,
+                    's3_storage_deleted' => true,
+                    'message' => 'The full archive is required at this destination before a differential backup can be stored.',
+                ];
+            } elseif ($streamToMultiple) {
                 // Storage aliases may address the same bucket, so each copy needs its own key.
                 $streamPaths[$s3->id] = $backupDirectory.'/'.$archiveName.'-'.$this->execution->uuid.'-'.$s3->id.'.tar.gz';
                 $replica['object_path'] = $streamPaths[$s3->id];
@@ -165,16 +181,21 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 ? 'docker volume inspect '.escapeshellarg($source).' >/dev/null'
                 : 'test -d '.escapeshellarg($source);
 
-            $containers = $this->backup->stop_during_backup ? $this->containersUsingVolume($source, $server) : [];
-            $archiveScript = self::archiveScript($compressionCpuPercentage);
+            $stateDirectory = ($this->differentialArchive || $streamToMultiple)
+                ? VolumeBackupRecoveryJob::streamStateDirectory($this->execution) : null;
+            if ($this->differentialArchive) {
+                $this->prepareArchiveState($server, $stateDirectory, $base);
+            }
+            $containers = ! $this->differentialArchive && $this->backup->stop_during_backup ? $this->containersUsingVolume($source, $server) : [];
+            $archiveScript = self::archiveScript($compressionCpuPercentage, $this->differentialArchive);
             try {
                 if ($streamToS3) {
                     $this->execution->update(['local_storage_deleted' => true]);
                     if ($streamToMultiple) {
-                        $streamState = VolumeBackupRecoveryJob::streamStateDirectory($this->execution);
+                        $this->execution->update(['s3_cleanup_pending' => true]);
                         $this->startStreamHelper($verifySourceCommand, $source, $containerName, $image, $server,
-                            expiresIn: max(1, $deadline - time() + 10), stateDirectory: $streamState);
-                        $archiveCommand = $this->streamToMultipleS3Command($destinations, $archiveScript, $streamPaths, $containerName, $image, $server, $deadline, '/archive-state/result');
+                            expiresIn: max(1, $deadline - time() + 10), stateDirectory: $stateDirectory);
+                        $archiveCommand = $this->streamToMultipleS3Command($captureDestinations, $archiveScript, $streamPaths, $containerName, $image, $server, $deadline, '/archive-state/result');
                     } else {
                         $streamS3 = $destinations->first();
                         $streamS3->testConnection(shouldSave: true);
@@ -187,6 +208,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 } else {
                     $archiveCommand = 'docker run --rm --name '.escapeshellarg($containerName)
                         .' -v '.escapeshellarg($source.':/volume:ro')
+                        .($stateDirectory === null ? '' : ' '.$this->archiveStateMount($server, $stateDirectory))
                         .' '.escapeshellarg($image)
                         .' sh -c '.escapeshellarg($archiveScript)
                         .' > '.escapeshellarg($backupLocation);
@@ -220,6 +242,11 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 'stop_container_ids' => null,
                 'stop_recovery_pending' => false,
             ]);
+
+            $incomplete = $this->differentialArchive && VolumeBackupRecoveryJob::archiveSourceIncomplete($this->execution, $server);
+            if ($incomplete) {
+                $this->execution->update(['source_incomplete' => true]);
+            }
 
             $streamResults = $streamToMultiple ? BackupArchiveStream::results((string) $archiveOutput) : [];
             $size = $streamToS3
@@ -282,6 +309,9 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 }
             }
 
+            if ($incomplete) {
+                $warning = trim(($warning ?? '').' The source changed while tar was reading the volume.');
+            }
             $warning = $warning === null ? null : $this->redact($warning);
             $this->execution->update([
                 'status' => 'success',
@@ -291,10 +321,6 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 's3_cleanup_pending' => $s3CleanupPending,
                 'local_storage_deleted' => $localStorageDeleted,
             ]);
-
-            if ($streamToMultiple && ! $uploadFailed) {
-                VolumeBackupRecoveryJob::clearStreamState($this->execution, $server);
-            }
 
             try {
                 $hasSnapshots = $this->backup->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL)->exists();
@@ -351,6 +377,10 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 'local_storage_deleted' => $archiveDeleted,
             ]);
 
+            if ($this->differentialArchive && ! $s3CleanupPending && $deadline - time() > 15) {
+                VolumeBackupRecoveryJob::clearStreamState($this->execution, $server);
+            }
+
             $safeMessage = $this->redact($exception->getMessage());
             throw $safeMessage === $exception->getMessage()
                 ? $exception
@@ -367,6 +397,10 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         $team->notify(new BackupSuccess($this->backup, $warning, $uploadFailed));
         if ($warning === null) {
             $this->notifyIfRecovered($team);
+        }
+        if (($this->differentialArchive || ($streamToMultiple && ! $uploadFailed))
+            && ! $s3CleanupPending && $deadline - time() > 15) {
+            VolumeBackupRecoveryJob::clearStreamState($this->execution, $server);
         }
     }
 
@@ -574,12 +608,16 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
     public function failed(?Throwable $exception): void
     {
-        if ($this->occurrenceUuid) {
-            app(ScheduledJobDeliveryService::class)->fail($this->occurrenceUuid, $this->job?->uuid() ?? $this->occurrenceUuid);
-        }
+        $claimToken = $this->job?->uuid() ?? $this->occurrenceUuid;
+        $failureMessage = $exception?->getMessage() ?? 'Volume backup timed out or was terminated.';
+        $recoveredArchive = false;
 
         // The catch in handle() already recovered the stopped containers of a run that the drain stopped.
         if (HorizonNodeDrainer::wasMoved(HorizonNodeDrainer::VOLUME_BACKUP, $this->backup->id)) {
+            if ($this->occurrenceUuid) {
+                app(ScheduledJobDeliveryService::class)->fail($this->occurrenceUuid, $claimToken);
+            }
+
             return;
         }
 
@@ -613,30 +651,64 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 }
             }
 
+            $recoveredArchive = $execution->backup_mode === ScheduledVolumeBackup::MODE_FULL
+                && ! $execution->stop_recovery_pending
+                && $execution->s3Replicas()->whereNotNull('object_path')->where('s3_uploaded', true)->where('s3_storage_deleted', false)->exists();
             $execution->update([
-                'status' => ($execution->hasUsablePrimarySnapshot() || $execution->hasLiveS3Copies()) ? 'success' : 'failed',
-                'message' => $this->redact(($exception?->getMessage() ?? 'Volume backup timed out or was terminated.').$recoveryError),
+                'status' => ($execution->hasUsablePrimarySnapshot() || $recoveredArchive) ? 'success' : 'failed',
+                'message' => $this->redact($failureMessage.$recoveryError),
                 'finished_at' => $execution->finished_at ?? now(),
                 'filename' => $filename,
                 'local_storage_deleted' => $localStorageDeleted,
             ]);
         }
 
-        $this->backup->team?->notify(new BackupFailed(
-            $this->backup,
-            $this->redact($exception?->getMessage() ?? 'Volume backup timed out or was terminated.'),
-        ));
+        if ($this->occurrenceUuid) {
+            $delivery = app(ScheduledJobDeliveryService::class);
+            if ($recoveredArchive) {
+                $delivery->complete($this->occurrenceUuid, $claimToken);
+            } else {
+                $delivery->fail($this->occurrenceUuid, $claimToken);
+            }
+        }
+
+        $warning = $this->redact($failureMessage);
+        $this->backup->team?->notify($recoveredArchive
+            ? new BackupSuccess($this->backup, $warning, true)
+            : new BackupFailed($this->backup, $warning));
     }
 
     /**
      * GNU tar exits with 1 when a file changes while it is read (for example, an app that writes to the volume
      * during a live backup). The archive is still valid, so only exit codes above 1 fail the backup.
      */
-    public static function archiveScript(int $compressionCpuPercentage): string
+    public static function archiveScript(int $compressionCpuPercentage, bool $differential = false): string
     {
         $compressorCommand = BackupCompression::compressorCommand($compressionCpuPercentage);
+        $options = $differential ? ' --listed-incremental=/archive-state/archive.snar' : '';
+        $markPartial = $differential ? '; touch /archive-state/incomplete' : '';
 
-        return "compressor=\$({$compressorCommand}); { tar -I \"\$compressor\" -cf - -C /volume . || { status=\$?; [ \$status -eq 1 ] || exit \$status; }; }";
+        return "compressor=\$({$compressorCommand}); { tar -I \"\$compressor\"{$options} -cf - -C /volume . || { status=\$?; [ \$status -eq 1 ] || exit \$status{$markPartial}; }; }";
+    }
+
+    private function prepareArchiveState(Server $server, string $directory, ?ScheduledVolumeBackupExecution $base): void
+    {
+        $commands = [$this->archiveStateSetup($directory)];
+        if ($base) {
+            $commands[] = 'install -m 666 '.escapeshellarg(VolumeArchiveBaseline::file($base)).' '.escapeshellarg($directory.'/archive.snar');
+        }
+        instant_remote_process($commands, $server, timeout: 10, disableMultiplexing: true, maxAttempts: 1);
+    }
+
+    private function archiveStateSetup(string $directory): string
+    {
+        // The parent blocks other host users; only the execution directory is mounted for a remapped Docker UID.
+        return 'sh -c '.escapeshellarg('install -d -m 700 '.escapeshellarg(dirname($directory)).' && install -d -m 733 '.escapeshellarg($directory));
+    }
+
+    private function archiveStateMount(Server $server, string $directory): string
+    {
+        return '--mount '.escapeshellarg('type=bind,source='.devHostDockerPath($server, $directory).',target=/archive-state');
     }
 
     /**
@@ -732,6 +804,12 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
         foreach ($this->execution->s3Replicas()->with('s3')->get() as $replica) {
             /** @var VolumeBackupS3Replica $replica */
+            if ($replica->s3_storage_deleted) {
+                $errors[] = ($replica->s3?->name ?? 'Deleted storage').': '.$replica->message;
+
+                continue;
+            }
+
             try {
                 if (! $replica->s3) {
                     throw new \RuntimeException('The selected backup storage no longer exists.');
@@ -807,12 +885,12 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
     {
         instant_remote_process(array_filter([
             $verifySourceCommand,
-            $stateDirectory === null ? null : 'install -d -m 700 '.escapeshellarg($stateDirectory),
+            $stateDirectory === null ? null : $this->archiveStateSetup($stateDirectory),
             'docker rm -f '.escapeshellarg($containerName).' >/dev/null 2>&1 || true',
             'docker run -d --rm --name '.escapeshellarg($containerName)
                 .' '.$environment
                 .' -v '.escapeshellarg($source.':/volume:ro')
-                .($stateDirectory === null ? '' : ' --mount '.escapeshellarg('type=bind,source='.devHostDockerPath($server, $stateDirectory).',target=/archive-state'))
+                .($stateDirectory === null ? '' : ' '.$this->archiveStateMount($server, $stateDirectory))
                 .($expiresIn === null ? '' : ' --entrypoint sleep')
                 .' '.escapeshellarg($image).($expiresIn === null ? '' : ' '.$expiresIn).' >/dev/null',
         ]), $server, timeout: $this->timeout, disableMultiplexing: true);

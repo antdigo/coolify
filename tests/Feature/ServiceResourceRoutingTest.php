@@ -634,6 +634,26 @@ test('service execution details show the repository and each incremental snapsho
         ->assertSee(str_repeat('d', 64));
 });
 
+test('both histories link a differential archive to its full backup', function () {
+    $volume = $this->ownServiceDatabase->persistentStorages()->create(['name' => 'archive-data', 'mount_path' => '/data']);
+    $backup = $volume->scheduledBackups()->create(['team_id' => $this->teamA->id, 'frequency' => 'daily']);
+    $base = $backup->executions()->create([
+        'archive_period' => 'weekly-2026-W49',
+        'status' => 'success', 'filename' => '/data/coolify/backups/base.tar.gz',
+    ]);
+    $delta = $backup->executions()->create([
+        'archive_period' => $base->archive_period,
+        'archive_base_id' => $base->id,
+        'status' => 'success', 'filename' => '/data/coolify/backups/delta.tar.gz',
+    ]);
+
+    Livewire::test(BackupExecutions::class, ['service' => $this->ownService])->call('openExecution', $delta->uuid)
+        ->assertSee('Differential archive')->assertSee('Download full archive')
+        ->assertSee(route('download.volume-backup', $base->id));
+    Livewire::test(VolumeBackups::class, ['storage' => $volume, 'resource' => $this->ownService, 'section' => 'executions'])
+        ->assertSee('Differential archive')->assertSee('Download full archive');
+});
+
 test('both histories show the same current snapshot availability', function (bool $partial, ?bool $uploaded, bool $deleted, string $label) {
     $storage = S3Storage::create(['key' => 'key', 'secret' => 'secret', 'region' => 'auto', 'bucket' => 'backups', 'team_id' => $this->teamA->id, 'name' => 'Snapshot target']);
     $volume = $this->ownServiceDatabase->persistentStorages()->create(['name' => 'data', 'mount_path' => '/data']);

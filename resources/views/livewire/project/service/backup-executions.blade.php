@@ -63,6 +63,18 @@
                         </div>
                     </div>
                 @endif
+                @if ($selectedExecution['requires_archive_base'])
+                    <div class="text-sm">
+                        <span>Differential archive</span>
+                        @if ($selectedExecution['archive_base_url'])
+                            @can('manageBackups', $service)
+                                <a class="underline" href="{{ $selectedExecution['archive_base_url'] }}">Download full archive</a>
+                            @endcan
+                        @else
+                            <span class="text-neutral-500 dark:text-fg-dim">Full archive unavailable</span>
+                        @endif
+                    </div>
+                @endif
                 @if ($selectedExecution['message'])
                     <div><p class="text-xs text-neutral-500 dark:text-fg-dim">Output</p><pre class="mt-1 max-h-80 overflow-auto rounded-md bg-neutral-100 p-3 font-mono text-xs whitespace-pre-wrap dark:bg-black/20">{{ $selectedExecution['message'] }}</pre></div>
                 @endif

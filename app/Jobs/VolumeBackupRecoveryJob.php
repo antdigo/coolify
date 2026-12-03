@@ -43,6 +43,8 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
 
     public const CATEGORY_UNKNOWN = 'unknown';
 
+    private const STREAM_COMMIT_GRACE_SECONDS = 600;
+
     private const UNREACHABLE_PATTERNS = [
         'ssh connection failed',
         'connection refused',
@@ -233,7 +235,8 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             }
         }
 
-        return self::CATEGORY_UNKNOWN;
+        return self::categorizeContainerFailure($exception) === self::CATEGORY_SERVER_UNREACHABLE
+            ? self::CATEGORY_SERVER_UNREACHABLE : self::CATEGORY_UNKNOWN;
     }
 
     private static function categorizeContainerFailure(Throwable $exception): string
@@ -358,10 +361,17 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         $container = escapeshellarg('volume-backup-'.$execution->uuid);
         $script = 'running=$(docker ps -aq --filter '.escapeshellarg('name=^/volume-backup-'.$execution->uuid.'$').') || exit 1; '
             .'[ -z "$running" ] || docker rm -f '.$container.' >/dev/null || exit 1; '
-            .'if [ -f '.escapeshellarg($state).' ]; then cat '.escapeshellarg($state).'; fi';
+            .'if [ -f '.escapeshellarg($state).' ]; then cat '.escapeshellarg($state).'; fi; '
+            .'printf "checked_at=%s\n" "$(date +%s)"';
         $output = instant_remote_process(['sh -c '.escapeshellarg($script)], $server, timeout: 15, disableMultiplexing: true, maxAttempts: 1);
         $results = BackupArchiveStream::results((string) $output);
+        if ($execution->archive_period !== null && self::archiveSourceIncomplete($execution, $server)) {
+            $execution->update(['source_incomplete' => true]);
+        }
         $size = $results['size'] ?? 0;
+        $deferred = false;
+        $canStillCommit = ! isset($results['done']) && isset($results['captured_at'], $results['checked_at'])
+            && $results['checked_at'] - $results['captured_at'] < self::STREAM_COMMIT_GRACE_SECONDS;
         $failure = null;
 
         foreach ($replicas as $replica) {
@@ -369,18 +379,15 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
                 $present = $size > 0 && $replica->s3 && $replica->object_path;
                 $uploaded = $present && (($results[$replica->s3_storage_id] ?? null) === $size);
                 if ($present && ! $uploaded) {
-                    $key = ltrim($replica->object_path, '/');
-                    $objects = $replica->s3->filesystem()->getClient()->listObjectsV2([
-                        'Bucket' => $replica->s3->bucket,
-                        'Prefix' => $key,
-                        'MaxKeys' => 1,
-                    ]);
-                    $object = $objects['Contents'][0] ?? [];
-                    if (($object['Key'] ?? null) === $key) {
-                        if ((int) $object['Size'] !== $size) {
-                            throw new RuntimeException('The S3 archive size does not match the capture receipt.');
-                        }
-                        $uploaded = true;
+                    $storedSize = $replica->s3->backupObjectSize($replica->object_path);
+                    if ($storedSize !== null && $storedSize !== $size) {
+                        throw new RuntimeException('The S3 archive size does not match the capture receipt.');
+                    }
+                    $uploaded = $storedSize === $size;
+                    if (! $uploaded && $canStillCommit) {
+                        $deferred = true;
+
+                        continue;
                     }
                 }
                 $replica->update(['s3_uploaded' => $uploaded, 's3_storage_deleted' => ! $uploaded, 'message' => $uploaded ? null : $replica->message]);
@@ -396,12 +403,16 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
                 'size' => $size ?: $execution->size,
                 'finished_at' => $execution->finished_at ?? now(),
             ]);
-        } elseif ($failure === null) {
+        } elseif ($failure === null && ! $deferred) {
             $execution->update(['status' => 'failed', 'finished_at' => $execution->finished_at ?? now()]);
         }
 
         if ($failure) {
             throw $failure;
+        }
+
+        if ($deferred) {
+            return;
         }
 
         $execution->update(['s3_cleanup_pending' => false]);
@@ -413,11 +424,23 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         return backup_dir().'/.streams/'.$execution->uuid;
     }
 
-    public static function clearStreamState(ScheduledVolumeBackupExecution $execution, Server $server): void
+    public static function archiveSourceIncomplete(ScheduledVolumeBackupExecution $execution, Server $server): bool
+    {
+        $path = escapeshellarg(self::streamStateDirectory($execution).'/incomplete');
+        $script = 'if [ -f '.$path.' ]; then echo incomplete; else echo complete; fi';
+
+        return instant_remote_process(['sh -c '.escapeshellarg($script)], $server, timeout: 10, disableMultiplexing: true, maxAttempts: 1) === 'incomplete';
+    }
+
+    public static function clearStreamState(ScheduledVolumeBackupExecution $execution, Server $server, bool $removeBase = false): void
     {
         $directory = self::streamStateDirectory($execution);
+        $files = [$directory.'/result', $directory.'/result.pending', $directory.'/incomplete'];
+        if ($removeBase || $execution->archive_base_id || $execution->source_incomplete || $execution->status === 'failed') {
+            $files[] = $directory.'/archive.snar';
+        }
         instant_remote_process([
-            'rm -f '.escapeshellarg($directory.'/result').' '.escapeshellarg($directory.'/result.pending'),
+            'rm -f '.implode(' ', array_map(escapeshellarg(...), $files)),
             'rmdir '.escapeshellarg($directory).' 2>/dev/null || true',
         ], $server, throwError: false, timeout: 10, disableMultiplexing: true, maxAttempts: 1);
     }

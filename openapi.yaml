@@ -20398,7 +20398,7 @@ components:
             - full
             - incremental
         full_backup_frequency:
-          description: 'Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data. This setting takes precedence over backup_mode.'
+          description: 'Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials. This setting takes precedence over backup_mode.'
           type: string
           default: every_run
           enum:
@@ -20514,7 +20514,7 @@ components:
             - full
             - incremental
         full_backup_frequency:
-          description: 'Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data.'
+          description: 'Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials.'
           type: string
           default: every_run
           enum:

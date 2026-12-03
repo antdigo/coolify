@@ -19,6 +19,8 @@ class ScheduledVolumeBackupExecution extends BaseModel
         'uuid',
         'scheduled_volume_backup_id',
         'backup_mode',
+        'archive_period',
+        'archive_base_id',
         'snapshot_id',
         'source_incomplete',
         'local_repository',
@@ -47,6 +49,7 @@ class ScheduledVolumeBackupExecution extends BaseModel
             'source_incomplete' => 'boolean',
             'local_repository' => 'boolean',
             'local_prune_pending' => 'boolean',
+            'archive_base_id' => 'integer',
             'size' => 'integer',
             'finished_at' => 'datetime',
             'stop_container_ids' => 'array',
@@ -58,6 +61,11 @@ class ScheduledVolumeBackupExecution extends BaseModel
             'recovery_last_attempt_at' => 'datetime',
             'recovery_needs_attention' => 'boolean',
         ];
+    }
+
+    public function archiveBase(): BelongsTo
+    {
+        return $this->belongsTo(self::class, 'archive_base_id');
     }
 
     public function isDownloadable(): bool

@@ -222,7 +222,7 @@ class BackupExecutions extends Component
             ->whereIn('id', $rows->where('type', 'database')->pluck('id'))
             ->get()->keyBy('id');
         $volumeExecutions = ScheduledVolumeBackupExecution::query()
-            ->with(['scheduledVolumeBackup.backupable.resource', 's3Replicas.s3'])
+            ->with(['scheduledVolumeBackup.backupable.resource', 's3Replicas.s3', 'archiveBase.s3Replicas'])
             ->whereIn('id', $rows->where('type', 'storage')->pluck('id'))
             ->get()->keyBy('id');
 
@@ -251,7 +251,7 @@ class BackupExecutions extends Component
                 'schedule' => $schedule->frequency,
                 's3_tooltip' => $s3Storages === '' ? null : 'S3 storage: '.$s3Storages,
                 'status' => $execution->status,
-                'status_label' => $incremental ? $execution->statusLabel() : str($execution->status)->headline()->toString(),
+                'status_label' => $isDatabase ? str($execution->status)->headline()->toString() : $execution->statusLabel(),
                 'incremental' => $incremental,
                 'can_retry_delivery' => $incremental && $execution->canRetryDelivery($destinationIds[$schedule->id]),
                 'snapshot_id' => $incremental ? $execution->snapshot_id : null,
@@ -269,6 +269,10 @@ class BackupExecutions extends Component
                 'size' => $execution->size,
                 'message' => $execution->message,
                 'filename' => $execution->filename,
+                'requires_archive_base' => ! $isDatabase && $execution->archive_base_id !== null,
+                'archive_base_url' => ! $isDatabase && $execution->archiveBase?->isDownloadable()
+                    ? route('download.volume-backup', $execution->archive_base_id)
+                    : null,
                 'download_url' => $execution->status === 'success' && $execution->isDownloadable()
                     ? route($isDatabase ? 'download.backup' : 'download.volume-backup', $execution->id)
                     : null,

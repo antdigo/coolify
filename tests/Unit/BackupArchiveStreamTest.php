@@ -46,12 +46,13 @@ it('persists producer size before the recipient can finish and then records the 
     $directory = sys_get_temp_dir().'/coolify-stream-test-'.bin2hex(random_bytes(6));
     mkdir($directory);
     $receipt = $directory.'/result';
-    $upload = 'bytes=$(wc -c); test "$(cat '.escapeshellarg($receipt).')" = size=7 || exit 1; printf "%s\n" "$bytes"';
+    $upload = 'bytes=$(wc -c); test "$(head -n 1 '.escapeshellarg($receipt).')" = size=7 || exit 1; printf "%s\n" "$bytes"';
 
     try {
         $command = BackupArchiveStream::command('printf archive', [11 => $upload], $receipt);
         Process::fromShellCommandline($command, timeout: 10)->mustRun();
-        expect(file_get_contents($receipt))->toBe("size=7\n11=7\n");
+        expect(BackupArchiveStream::results(file_get_contents($receipt)))
+            ->toMatchArray(['size' => 7, 11 => 7, 'done' => 1]);
     } finally {
         foreach (glob($directory.'/*') as $file) {
             unlink($file);

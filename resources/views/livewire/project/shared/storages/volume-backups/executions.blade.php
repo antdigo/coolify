@@ -95,6 +95,16 @@
                                     @endif
                                 @else
                                     <x-forms.copy-input :text="$execution->filename ?? 'No archive name'" />
+                                    @if ($execution->archive_base_id)
+                                        <span class="block text-[11px] text-neutral-500 dark:text-fg-dim">Differential archive</span>
+                                        @if ($execution->archiveBase?->isDownloadable())
+                                            @can('manageBackups', $resource)
+                                                <button type="button" class="underline" wire:click="downloadBackup({{ $execution->archive_base_id }})">Download full archive</button>
+                                            @endcan
+                                        @else
+                                            <span class="block text-[11px] text-neutral-500 dark:text-fg-dim">Full archive unavailable</span>
+                                        @endif
+                                    @endif
                                 @endif
                             </span>
 
@@ -137,6 +147,8 @@
                                             :title="$replica->message" />
                                         @if ($incremental && $replica->snapshot_id)
                                             <x-forms.copy-input :text="$replica->snapshot_id" />
+                                        @elseif ($replica->object_path && $replica->s3_uploaded && ! $replica->s3_storage_deleted)
+                                            <x-copy-button :value="$replica->object_path" label="Copy archive key" />
                                         @endif
                                     </span>
                                 @endforeach
