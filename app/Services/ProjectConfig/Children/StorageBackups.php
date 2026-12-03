@@ -120,6 +120,7 @@ class StorageBackups implements ChildRecords
 
     private function canonicalEntry(array $entry): array
     {
+        $entry = array_replace($entry, ScheduledVolumeBackup::formatSettings($entry));
         foreach (self::FIELDS as $path => [, $default, $jsonType]) {
             if (! array_key_exists($path, $entry)) {
                 continue;
@@ -182,11 +183,9 @@ class StorageBackups implements ChildRecords
         ];
         $properties['full_backup_frequency'] += [
             'enum' => ScheduledVolumeBackup::FULL_BACKUP_FREQUENCIES,
-            'default' => 'once',
-            'description' => 'When incremental backups start a new full backup. Applies only to incremental mode.',
+            'default' => 'every_run',
+            'description' => 'Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data.',
         ];
-        $properties['retention_local_max_storage']['description'] = 'Maximum local archive storage in GB. Applies to full archives only.';
-        $properties['retention_s3_max_storage']['description'] = 'Maximum remote archive storage in GB. Applies to full archives only.';
         ksort($properties);
 
         return [
@@ -216,11 +215,11 @@ class StorageBackups implements ChildRecords
             if (! in_array($mode, self::MODES, true)) {
                 $errors[] = new ConfigError("{$path}.backup_mode", 'Use full or incremental.');
             }
-            $incremental = $mode === ScheduledVolumeBackup::MODE_INCREMENTAL;
+            $incremental = ScheduledVolumeBackup::formatSettings($entry)['backup_mode'] === ScheduledVolumeBackup::MODE_INCREMENTAL;
             $saveS3 = (bool) ($entry['save_s3'] ?? false);
             if (array_key_exists('full_backup_frequency', $entry)
                 && ! in_array($entry['full_backup_frequency'], ScheduledVolumeBackup::FULL_BACKUP_FREQUENCIES, true)) {
-                $errors[] = new ConfigError("{$path}.full_backup_frequency", 'Use once, weekly or monthly.');
+                $errors[] = new ConfigError("{$path}.full_backup_frequency", 'Use every_run, once, weekly or monthly.');
             }
             if (($entry['disable_local_backup'] ?? false) && ! $saveS3) {
                 $errors[] = new ConfigError("{$path}.disable_local_backup", 'Local backups can only be disabled when S3 backups are enabled.');
@@ -323,7 +322,7 @@ class StorageBackups implements ChildRecords
             }
             $attributes['disable_local_backup'] = $saveS3 && $attributes['disable_local_backup'];
 
-            $backup = $rows->first()->scheduledBackups()->updateOrCreate([], $attributes);
+            $backup = $rows->first()->scheduledBackups()->updateOrCreate([], array_replace($attributes, ScheduledVolumeBackup::formatSettings($entry)));
             $backup->syncS3Storages($saveS3 ? $storageIds : []);
             // One schedule per volume: the other containers that mount the same volume lose theirs.
             $this->deleteSchedules($rows->slice(1));

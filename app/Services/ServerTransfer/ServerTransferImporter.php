@@ -2635,7 +2635,8 @@ class ServerTransferImporter
                 $uuid = new_public_id();
             }
 
-            $mode = data_get($backupPayload, 'backup_mode', ScheduledVolumeBackup::MODE_FULL);
+            $format = ScheduledVolumeBackup::formatSettings($backupPayload);
+            $mode = $format['backup_mode'];
             $s3Ids = $this->importedBackupS3StorageIds($backupPayload);
             if ($mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
                 $s3Ids = S3Storage::query()->whereIn('id', $s3Ids)->get()
@@ -2665,8 +2666,7 @@ class ServerTransferImporter
                 'uuid' => $uuid,
                 'backupable_type' => $volume->getMorphClass(),
                 'backupable_id' => $volume->id,
-                'backup_mode' => $mode,
-                'full_backup_frequency' => data_get($backupPayload, 'full_backup_frequency', 'once'),
+                ...$format,
                 'team_id' => $teamId,
                 's3_storage_id' => $s3Id,
                 'frequency' => data_get($backupPayload, 'frequency'),

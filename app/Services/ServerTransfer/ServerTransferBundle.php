@@ -204,7 +204,7 @@ class ServerTransferBundle
             }
             if (array_key_exists('full_backup_frequency', $backup)
                 && ! in_array($backup['full_backup_frequency'], ScheduledVolumeBackup::FULL_BACKUP_FREQUENCIES, true)) {
-                $errors[] = "volume_backups.{$i}.full_backup_frequency must be once, weekly or monthly.";
+                $errors[] = "volume_backups.{$i}.full_backup_frequency must be every_run, once, weekly or monthly.";
             }
         }
 

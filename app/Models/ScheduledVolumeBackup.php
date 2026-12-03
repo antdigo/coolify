@@ -19,7 +19,7 @@ class ScheduledVolumeBackup extends BaseModel
 
     public const string MODE_INCREMENTAL = 'incremental';
 
-    public const array FULL_BACKUP_FREQUENCIES = ['once', 'weekly', 'monthly'];
+    public const array FULL_BACKUP_FREQUENCIES = ['every_run', 'once', 'weekly', 'monthly'];
 
     public const string MISSING_REMOTE_DESTINATION = 'Select a remote backup destination or explicitly switch to local backups.';
 
@@ -47,6 +47,18 @@ class ScheduledVolumeBackup extends BaseModel
         'timeout',
         'missing_backup_notification_days',
     ];
+
+    /** Older schedules express the same choice using backup_mode and an incremental period. */
+    public static function formatSettings(array $settings): array
+    {
+        $period = $settings['full_backup_frequency'] ?? null;
+        $mode = $settings['backup_mode'] ?? ($period === null ? self::MODE_FULL : self::MODE_INCREMENTAL);
+        if ($period === 'every_run' || $mode === self::MODE_FULL) {
+            return ['backup_mode' => self::MODE_FULL, 'full_backup_frequency' => 'once'];
+        }
+
+        return ['backup_mode' => $mode, 'full_backup_frequency' => $period ?? 'once'];
+    }
 
     protected function casts(): array
     {

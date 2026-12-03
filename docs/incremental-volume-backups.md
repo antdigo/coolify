@@ -7,15 +7,17 @@ Open **Backups** on the application or service and select its volume or director
 | Every run | The usual complete tar archive, with the existing compression, destination, retention and download settings. |
 | Weekly | The first run of each ISO week starts an independent restic repository. Later runs in that week add changed data. |
 | Monthly | The first run of each calendar month starts an independent repository. |
-| Once | Runs share a single repository. Set the snapshot count and age limits to zero for unlimited history. |
+| Once | Runs share a single repository. Set all retention limits to zero for unlimited history. |
 
-Calendar boundaries use the server timezone. Every restic snapshot describes the full file tree visible to that capture and can be restored by ID. The **Size** column reports the packed data added by the capture. At each location, archives and snapshots share the same count and age limits, including after a frequency change. Byte limits apply to full archives, because several snapshots can share the same stored bytes.
+The API and Project Config accept the same four values in `full_backup_frequency`: `every_run`, `weekly`, `monthly` or `once`. Omitting the format keeps the standard archive default.
+
+Calendar boundaries use the server timezone. Every restic snapshot describes the full file tree visible to that capture and can be restored by ID. The **Size** column reports the packed data added by the capture. At each location, archives and snapshots share the same count, age and size limits, including after a frequency change. The size limit counts archive files and the actual size of restic data packs in active repositories. Shared packs count once. When the total exceeds the limit, Coolify removes the oldest eligible points and measures the remaining packs after pruning. The size limit preserves the newest complete point and a primary still needed for delivery. These can exceed the configured budget. Repository metadata and provider-side object versions are outside this calculation.
 
 Choose destinations as for other backups. Local-only schedules write to the server. With a local copy enabled, the server holds the primary repository and copies the snapshot to the selected remote storages. With local copies disabled, the first remote receives the capture directly. Each destination reuses the data in its own repository. Coolify transfers the missing blobs referenced by the requested snapshot and publishes the original snapshot ID after the transfer completes. A failed delivery can be retried from **Executions** using the saved primary. The backup directory follows the same team and volume path as full archives. Each repository below it has a separate identity for the schedule, primary location, and encryption key.
 
 Removing the last destination of a remote-only incremental schedule pauses it. To run it again, select a destination or explicitly enable local backups. Removing a failed destination also releases the primary snapshot for normal retention. Copies already delivered to that destination keep their recorded history.
 
-A mirror needs list, read and write access within the repository prefix. Coolify also needs delete access to enforce retention there. Set the remote count and age limits to zero to leave retention to the storage provider. These limits apply to all remote destinations on the schedule.
+A mirror needs list, read and write access within the repository prefix. Coolify also needs delete access to enforce retention there. Set the remote count, age and size limits to zero to leave retention to the storage provider. These limits apply to all remote destinations on the schedule.
 
 The helper mounts the source read-only. Keeping containers running allows files to change during a capture. Coolify flags a snapshot if restic reports unreadable files. Use a separate database backup for live database consistency.
 

@@ -189,21 +189,48 @@ class RunIncrementalVolumeBackup
 
     public function mirrorHasBackupData(Server $server, S3Storage $storage, string $path, string $name, int $deadline): bool
     {
-        self::validatePath($path, allowLegacy: true);
-        $env = $this->rcloneCredentials('storage', $storage);
-        if ($storage->isS3()) {
-            $env['RCLONE_CONFIG_STORAGE_NO_HEAD_OBJECT'] = 'true';
-        }
-        // Copy can fail before the repository has a config or usable keys. Inspect the root without opening or creating it.
-        $listing = $this->runContainer($server, $name, $deadline, $env, RcloneTransfer::image(), [
-            'rclone', '--config=/dev/null', '--s3-no-check-bucket', 'lsf', '--dirs-only', $this->rclonePath('storage', $storage, $path),
-        ], $this->endpointHostOptions($storage), '');
+        // A failed copy can leave packs without a valid config or key.
+        $listing = $this->inspectRepository($server, $storage, $path, $name, $deadline, ['lsf', '--dirs-only']);
         if ($listing->exitCode() === 3) { // rclone's directory-not-found exit code
             return false;
         }
         $this->requireSuccess($listing);
 
         return array_intersect(['data/', 'index/', 'snapshots/'], explode("\n", trim($listing->output()))) !== [];
+    }
+
+    public function repositoryBytes(Server $server, ?S3Storage $storage, string $path, string $name, int $deadline): int
+    {
+        $size = $this->inspectRepository($server, $storage, $path, $name, $deadline, ['size', '--json', '--include', '/data/**']);
+        $this->requireSuccess($size);
+        $report = json_decode($size->output(), true, flags: JSON_THROW_ON_ERROR);
+        if (! is_int($report['bytes'] ?? null) || $report['bytes'] < 0 || ($report['sizeless'] ?? 0) !== 0) {
+            throw new RuntimeException('Cannot determine the size of the repository packs.');
+        }
+
+        return $report['bytes'];
+    }
+
+    private function inspectRepository(Server $server, ?S3Storage $storage, string $path, string $name, int $deadline, array $arguments): ProcessResult
+    {
+        self::validatePath($path, allowLegacy: $storage !== null);
+        $env = [];
+        $mount = $prepare = '';
+        $target = '/repository';
+        if ($storage) {
+            $env = $this->rcloneCredentials('storage', $storage);
+            if ($storage->isS3()) {
+                $env['RCLONE_CONFIG_STORAGE_NO_HEAD_OBJECT'] = 'true';
+            }
+            $mount = $this->endpointHostOptions($storage);
+            $target = $this->rclonePath('storage', $storage, $path);
+        } else {
+            [$mount, $prepare] = $this->localRepository($server, '/'.$path, readOnly: true);
+            $mount .= ' --network none';
+        }
+
+        return $this->runContainer($server, $name, $deadline, $env, RcloneTransfer::image(),
+            ['rclone', '--config=/dev/null', '--s3-no-check-bucket', ...$arguments, $target], $mount, $prepare);
     }
 
     public function forget(

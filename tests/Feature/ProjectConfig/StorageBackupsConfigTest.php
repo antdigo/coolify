@@ -314,6 +314,15 @@ it('round trips the incremental volume backup mode through Project Config', func
         ->toBe('incremental');
     expect(data_get(json_decode(json_encode($exported), true), 'resources.api.storage_backups.app-data.full_backup_frequency'))
         ->toBe('monthly');
+
+    $full = storageBackupsApp(['storage_backups' => ['app-data' => ['frequency' => 'daily', 'backup_mode' => 'incremental', 'full_backup_frequency' => 'every_run']]]);
+    $revision = storageBackupsApply($full);
+    expect($revision->status->value)->toBe('waiting_approval');
+    $revision->update(['approved_at' => now(), 'approved_by' => $this->fx['user']->id]);
+    app(ConfigApplier::class)->apply($revision->fresh());
+    expect($revision->fresh()->status->value)->toBe('applied')
+        ->and(ScheduledVolumeBackup::query()->sole()->backup_mode)->toBe('full')
+        ->and(storageBackupsPlan(storageBackupsApp(['storage_backups' => ['app-data' => ['frequency' => 'daily']]]))->changes)->toBe([]);
 });
 
 it('can reapply a paused remote-only schedule exported after its last destination was deleted', function () {

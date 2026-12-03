@@ -32233,10 +32233,11 @@
                         ]
                     },
                     "full_backup_frequency": {
-                        "description": "When incremental backups start a new full backup. Applies only to incremental mode.",
+                        "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data.",
                         "type": "string",
-                        "default": "once",
+                        "default": "every_run",
                         "enum": [
+                            "every_run",
                             "once",
                             "weekly",
                             "monthly"
@@ -32282,7 +32283,6 @@
                         "minimum": 0
                     },
                     "retention_max_storage_locally": {
-                        "description": "Maximum local archive storage in GB. Applies to full archives only.",
                         "type": "number",
                         "format": "float",
                         "default": 0,
@@ -32302,7 +32302,6 @@
                         "minimum": 0
                     },
                     "retention_max_storage_s3": {
-                        "description": "Maximum remote archive storage in GB. Applies to full archives only.",
                         "type": "number",
                         "format": "float",
                         "default": 0,
@@ -32379,10 +32378,11 @@
                         ]
                     },
                     "full_backup_frequency": {
-                        "description": "When incremental backups start a new full backup. Applies only to incremental mode.",
+                        "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data.",
                         "type": "string",
-                        "default": "once",
+                        "default": "every_run",
                         "enum": [
+                            "every_run",
                             "once",
                             "weekly",
                             "monthly"
@@ -32418,7 +32418,6 @@
                         "type": "integer"
                     },
                     "retention_max_storage_locally": {
-                        "description": "Maximum local archive storage in GB. Applies to full archives only.",
                         "type": "number",
                         "format": "float"
                     },
@@ -32429,7 +32428,6 @@
                         "type": "integer"
                     },
                     "retention_max_storage_s3": {
-                        "description": "Maximum remote archive storage in GB. Applies to full archives only.",
                         "type": "number",
                         "format": "float"
                     },

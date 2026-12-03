@@ -108,7 +108,7 @@ class VolumeBackups extends Component
             'enabled' => ['required', 'boolean'],
             'saveToS3' => ['required', 'boolean'],
             'disableLocalBackup' => ['required', 'boolean'],
-            'fullBackupFrequency' => ['required', 'in:every_run,'.implode(',', ScheduledVolumeBackup::FULL_BACKUP_FREQUENCIES)],
+            'fullBackupFrequency' => ['required', 'in:'.implode(',', ScheduledVolumeBackup::FULL_BACKUP_FREQUENCIES)],
             'keepContainersRunning' => ['required', 'boolean'],
             's3StorageIds' => ['array'],
             'retentionAmountLocally' => ['required', 'integer', 'min:0', 'max:10000'],
@@ -451,28 +451,8 @@ class VolumeBackups extends Component
                 return false;
             }
 
-            $server = $this->backup->server();
-            if ($execution->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
-                if (($execution->snapshot_id || $execution->repository_path) && ($execution->local_repository || $this->delete_backup_s3)) {
-                    if (! $server) {
-                        throw new \RuntimeException('The server is unavailable for snapshot removal.');
-                    }
-                    app(PruneVolumeBackups::class)->handle($this->backup, $server, 'volume-backup-'.$execution->uuid,
-                        time() + $this->backup->timeout, $execution->local_repository, $this->delete_backup_s3, $execution->id);
-                }
-            } else {
-                if (! $execution->local_storage_deleted && filled($execution->filename)) {
-                    if (! $server) {
-                        throw new \RuntimeException('The server is unavailable.');
-                    }
-
-                    deleteBackupsLocally($execution->filename, $server, throwError: true);
-                }
-
-                if ($this->delete_backup_s3) {
-                    $execution->deleteS3Copies();
-                }
-            }
+            app(PruneVolumeBackups::class)->handle($this->backup, $this->backup->server(), 'volume-backup-'.$execution->uuid,
+                time() + $this->backup->timeout, deleteLocal: true, deleteRemote: $this->delete_backup_s3, executionId: $execution->id);
 
             $execution->delete();
             $this->delete_backup_s3 = false;
@@ -546,8 +526,7 @@ class VolumeBackups extends Component
             'team_id' => $this->resourceTeamId(),
             'frequency' => $this->frequency,
             'enabled' => $enabled,
-            'backup_mode' => $this->fullBackupFrequency === 'every_run' ? ScheduledVolumeBackup::MODE_FULL : ScheduledVolumeBackup::MODE_INCREMENTAL,
-            'full_backup_frequency' => $this->fullBackupFrequency === 'every_run' ? 'once' : $this->fullBackupFrequency,
+            ...ScheduledVolumeBackup::formatSettings(['full_backup_frequency' => $this->fullBackupFrequency]),
             'save_s3' => $this->saveToS3,
             'disable_local_backup' => $this->disableLocalBackup,
             'stop_during_backup' => ! $this->keepContainersRunning,

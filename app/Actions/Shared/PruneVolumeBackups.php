@@ -15,19 +15,18 @@ use Throwable;
 class PruneVolumeBackups
 {
     public function handle(
-        ScheduledVolumeBackup $backup, Server $server, string $name, int $deadline,
+        ScheduledVolumeBackup $backup, ?Server $server, string $name, int $deadline,
         bool $deleteLocal = false, bool $deleteRemote = false, ?int $executionId = null,
         bool $includeSnapshots = true,
     ): void {
         $explicit = $deleteLocal || $deleteRemote;
-        $local = $deleteLocal || ! $explicit;
-        $remote = $deleteRemote || ! $explicit;
-        $retainLocal = $deleteLocal || $backup->retention_amount_locally > 0 || $backup->retention_days_locally > 0;
-        $retainRemote = $deleteRemote || $backup->retention_amount_s3 > 0 || $backup->retention_days_s3 > 0;
+        $local = $deleteLocal || (! $explicit && ($backup->retention_amount_locally || $backup->retention_days_locally || $backup->retention_max_storage_locally));
+        $remote = $deleteRemote || (! $explicit && ($backup->save_s3 || $includeSnapshots) && ($backup->retention_amount_s3 || $backup->retention_days_s3 || $backup->retention_max_storage_s3));
         $executions = $backup->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL);
         if ($deleteRemote) {
             // Older releases kept cleanup pending after the operator removed the storage and its credentials.
-            VolumeBackupS3Replica::query()->whereNull('s3_storage_id')->where('s3_storage_deleted', true)->where('prune_pending', true)
+            VolumeBackupS3Replica::query()->when($executionId !== null, fn ($query) => $query->where('execution_id', $executionId))
+                ->whereNull('s3_storage_id')->where('s3_storage_deleted', true)->where('prune_pending', true)
                 ->whereIn('execution_id', (clone $executions)->select('id')->reorder())->update(['prune_pending' => false]);
         }
         if ($executionId !== null) {
@@ -35,22 +34,22 @@ class PruneVolumeBackups
             $path = (clone $executions)->whereKey($executionId)->value('repository_path');
             $executions->where('repository_path', $path);
         }
-        $executions = $executions->where(function ($query) use ($local, $remote, $retainLocal, $retainRemote) {
-            if ($local) {
+        $executions = $executions->where(function ($query) use ($local, $remote, $explicit) {
+            if ($local || ! $explicit) {
                 $query->orWhere(fn ($query) => $query->where('local_repository', true)
                     ->where(fn ($query) => $query->where('local_prune_pending', true)
-                        ->when($retainLocal, fn ($query) => $query->orWhere(fn ($query) => $query->whereNotNull('snapshot_id')->where('local_storage_deleted', false)))));
+                        ->when($local, fn ($query) => $query->orWhere(fn ($query) => $query->whereNotNull('snapshot_id')->where('local_storage_deleted', false)))));
             }
-            if ($remote) {
+            if ($remote || ! $explicit) {
                 $query->orWhereHas('s3Replicas', fn ($query) => $query->where('prune_pending', true)
-                    ->when($retainRemote, fn ($query) => $query->orWhere(fn ($query) => $query->whereNotNull('snapshot_id')->where('s3_storage_deleted', false))));
+                    ->when($remote, fn ($query) => $query->orWhere(fn ($query) => $query->whereNotNull('snapshot_id')->where('s3_storage_deleted', false))));
             }
         })->with('s3Replicas.s3')->orderByDesc('id');
         $executions = $includeSnapshots ? $executions->get() : collect();
 
         $password = $executions->isEmpty() ? '' : $backup->resticPassword();
         $key = substr(hash('sha256', $password), 0, 16);
-        $locations = $explicit ? [] : $this->archiveLocations($backup, $includeSnapshots);
+        $locations = $this->archiveLocations($backup, $local, $remote, $explicit, $executionId);
         foreach ($executions as $execution) {
             $selected = $explicit && ($executionId === null || $executionId === $execution->id);
             if (! preg_match('~/'.preg_quote($backup->uuid, '~').'/[^/]+/'.$key.'(?:/[^/]+)?$~D', (string) $execution->repository_path)) {
@@ -61,14 +60,14 @@ class PruneVolumeBackups
                 continue;
             }
 
-            if ($local && $execution->local_repository && (! $execution->local_storage_deleted || $execution->local_prune_pending)) {
-                if (str_contains($execution->repository_path, '/'.$backup->uuid.'/local-'.$server->uuid.'/')) {
+            if (($local || ! $explicit) && $execution->local_repository && (! $execution->local_storage_deleted || $execution->local_prune_pending)) {
+                if ($server && str_contains($execution->repository_path, '/'.$backup->uuid.'/local-'.$server->uuid.'/')) {
                     $locations['local'][] = ['execution' => $execution, 'replica' => null];
                 } elseif ($selected) {
                     throw new RuntimeException('The server that holds the local snapshot has changed.');
                 }
             }
-            if (! $remote) {
+            if ($explicit && ! $remote) {
                 continue;
             }
 
@@ -102,26 +101,30 @@ class PruneVolumeBackups
                 }
 
                 return ! ($replica?->s3_storage_deleted ?? $execution->local_storage_deleted);
-            });
+            })->keyBy('execution.id');
             $expired = $explicit
                 ? $live->when($executionId !== null, fn ($live) => $live->where('execution.id', $executionId))
                 : $this->outsideRetention($backup, $replica !== null, $live, $destinationIds);
-            $archives = $expired->where('execution.backup_mode', ScheduledVolumeBackup::MODE_FULL);
-            if ($archives->isNotEmpty()) {
-                try {
-                    $this->deleteArchives($server, $replica, $archives);
-                } catch (Throwable $exception) {
-                    $errors[] = $exception->getMessage();
+            $repositories = $location->where('execution.backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL)->groupBy('execution.repository_path');
+            try {
+                $batches = $this->removalBatches($expired, $live, $explicit ? 0 : ($replica ? $backup->retention_max_storage_s3 : $backup->retention_max_storage_locally),
+                    $destinationIds, fn (string $path) => $runner->repositoryBytes($server, $storage, $path, $name, $deadline));
+                foreach ($batches as $pass => $batch) {
+                    $archives = $batch->where('execution.backup_mode', ScheduledVolumeBackup::MODE_FULL);
+                    if ($archives->isNotEmpty()) {
+                        $this->deleteArchives($server, $replica, $archives, $explicit);
+                    }
+                    // The initial pass also resumes interrupted forget/prune operations.
+                    $snapshot = $batch->firstWhere('execution.backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL);
+                    $paths = $pass === 0 ? $repositories : $repositories->only($snapshot ? [$snapshot['execution']->repository_path] : []);
+                    $ids = $batch->pluck('execution')->keyBy('id');
+                    foreach ($paths as $path => $repository) {
+                        $this->pruneRepository($runner, $server ?? throw new RuntimeException('The server is unavailable for snapshot removal.'),
+                            $storage, $path, $password, $name, $deadline, $repository, $ids, $pass === 0 ? $executionId : $snapshot['execution']->id, $backup->uuid, $destinationIds);
+                    }
                 }
-            }
-
-            foreach ($location->where('execution.backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL)->groupBy('execution.repository_path') as $path => $repository) {
-                try {
-                    $this->pruneRepository($runner, $server, $storage, $path, $password, $name, $deadline,
-                        $repository, $expired->pluck('execution')->keyBy('id'), $executionId, $backup->uuid, $destinationIds);
-                } catch (Throwable $exception) {
-                    $errors[] = $exception->getMessage();
-                }
+            } catch (Throwable $exception) {
+                $errors[] = $exception->getMessage();
             }
         }
 
@@ -130,16 +133,16 @@ class PruneVolumeBackups
         }
     }
 
-    private function archiveLocations(ScheduledVolumeBackup $backup, bool $includeSnapshots): array
+    private function archiveLocations(ScheduledVolumeBackup $backup, bool $local, bool $remote, bool $explicit, ?int $executionId): array
     {
-        $local = $backup->retention_amount_locally || $backup->retention_days_locally || $backup->retention_max_storage_locally;
-        $remote = ($backup->save_s3 || $includeSnapshots) && ($backup->retention_amount_s3 || $backup->retention_days_s3 || $backup->retention_max_storage_s3);
         if (! $local && ! $remote) {
             return [];
         }
 
         $live = fn ($query) => $query->where('s3_uploaded', true)->where('s3_storage_deleted', false);
-        $archives = $backup->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)->where('status', 'success')
+        $archives = $backup->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)
+            ->when(! $explicit, fn ($query) => $query->where('status', 'success'))
+            ->when($executionId !== null, fn ($query) => $query->whereKey($executionId))
             ->where(fn ($query) => $query->when($local, fn ($query) => $query->where('local_storage_deleted', false))
                 ->when($remote, fn ($query) => $query->orWhereHas('s3Replicas', $live)))
             ->when($remote, fn ($query) => $query->with(['s3Replicas' => fn ($query) => $live($query)->with('s3')]))
@@ -159,17 +162,20 @@ class PruneVolumeBackups
         return $locations;
     }
 
-    private function deleteArchives(Server $server, ?VolumeBackupS3Replica $replica, Collection $copies): void
+    private function deleteArchives(?Server $server, ?VolumeBackupS3Replica $replica, Collection $copies, bool $explicit): void
     {
         $executions = $copies->pluck('execution');
         $filenames = $executions->pluck('filename')->filter()->values()->all();
         if (! $replica) {
             if ($filenames !== []) {
-                deleteBackupsLocally($filenames, $server, throwError: true);
+                deleteBackupsLocally($filenames, $server ?? throw new RuntimeException('The server is unavailable, so local backup archives cannot be deleted.'), throwError: true);
                 ScheduledVolumeBackupExecution::query()->whereKey($executions->pluck('id'))->update(['local_storage_deleted' => true]);
             }
 
             return;
+        }
+        if (! $replica->s3 && $explicit) {
+            throw new RuntimeException('The S3 storage used by an existing backup is unavailable.');
         }
         if ($replica->s3 && $filenames !== []) {
             deleteBackupsS3($filenames, $replica->s3);
@@ -182,33 +188,69 @@ class PruneVolumeBackups
     {
         $amount = $remote ? $backup->retention_amount_s3 : $backup->retention_amount_locally;
         $days = $remote ? $backup->retention_days_s3 : $backup->retention_days_locally;
-        $maxBytes = ($remote ? $backup->retention_max_storage_s3 : $backup->retention_max_storage_locally) * 1024 ** 3;
         $cutoff = $days ? now()->subDays($days) : null;
 
-        // A partial capture cannot replace a complete copy; only archive sizes represent whole files on disk.
-        return $live->groupBy('execution.source_incomplete')->flatMap(function (Collection $copies, $incomplete) use ($amount, $cutoff, $maxBytes, $destinationIds) {
+        // A partial capture cannot replace a complete copy.
+        return $live->groupBy('execution.source_incomplete')->flatMap(function (Collection $copies, $incomplete) use ($amount, $cutoff, $destinationIds) {
             $limit = $incomplete && ($amount || $cutoff) ? 1 : $amount;
-            $archiveCount = $archiveBytes = 0;
 
-            return $copies->filter(function (array $copy, int $position) use ($limit, $cutoff, $maxBytes, $destinationIds, &$archiveCount, &$archiveBytes): bool {
-                $execution = $copy['execution'];
-                $replica = $copy['replica'];
-                if ($execution->backup_mode === ScheduledVolumeBackup::MODE_FULL) {
-                    $archiveCount++;
-                    $archiveBytes += $execution->size;
-                    if ($maxBytes > 0 && $archiveCount > 1 && $archiveBytes > $maxBytes) {
-                        return true;
-                    }
-                } else {
-                    $primary = ! $replica || (! $execution->local_repository && $replica->s3_storage_id === $execution->s3_storage_id);
-                    if ($primary && ! $execution->source_incomplete && $execution->hasPendingDeliveries($destinationIds)) {
-                        return false;
-                    }
-                }
+            return $copies->values()->filter(fn (array $copy, int $position) => (($limit > 0 && $position >= $limit) || ($cutoff && $copy['execution']->created_at->lt($cutoff)))
+                && ! $this->awaitingDelivery($copy, $destinationIds));
+        })->keyBy('execution.id');
+    }
 
-                return ($limit > 0 && $position >= $limit) || ($cutoff && $execution->created_at->lt($cutoff));
-            });
-        });
+    private function awaitingDelivery(array $copy, array $destinationIds): bool
+    {
+        $execution = $copy['execution'];
+        $replica = $copy['replica'];
+        $primary = ! $replica || (! $execution->local_repository && $replica->s3_storage_id === $execution->s3_storage_id);
+
+        return $primary && $execution->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL
+            && ! $execution->source_incomplete && $execution->hasPendingDeliveries($destinationIds);
+    }
+
+    private function removalBatches(Collection $expired, Collection $live, float $maxGb, array $destinationIds, callable $measure): \Generator
+    {
+        yield $expired;
+        if ($maxGb <= 0) {
+            return;
+        }
+
+        $maxBytes = $maxGb * 1024 ** 3;
+        $kept = $live->except($expired->keys()->all());
+        // Preserve the newest complete point, even when it alone exceeds the budget.
+        $latest = $kept->firstWhere('execution.source_incomplete', false) ?? $kept->first();
+        $candidates = $kept->reverse()->reject(fn ($copy) => $copy === $latest || $this->awaitingDelivery($copy, $destinationIds));
+        if ($candidates->isEmpty()) {
+            return;
+        }
+
+        $paths = $kept->pluck('execution.repository_path')->filter()->countBy();
+        $bytes = $paths->map(fn ($count, $path) => $measure($path));
+        $total = $bytes->sum() + $kept->where('execution.backup_mode', ScheduledVolumeBackup::MODE_FULL)->sum('execution.size');
+        $archives = collect();
+        foreach ($candidates as $id => $copy) {
+            if ($total <= $maxBytes) {
+                break;
+            }
+            $path = $copy['execution']->repository_path;
+            if ($path === null) {
+                $archives->put($id, $copy);
+                $total -= $copy['execution']->size;
+
+                continue;
+            }
+            yield $archives->put($id, $copy);
+            $archives = collect();
+            // Shared packs may still be needed by another snapshot. Measure again after prune.
+            $paths[$path] = $paths[$path] - 1;
+            $remaining = $paths[$path] ? $measure($path) : 0;
+            $total += $remaining - $bytes[$path];
+            $bytes[$path] = $remaining;
+        }
+        if ($archives->isNotEmpty()) {
+            yield $archives;
+        }
     }
 
     private function pruneRepository(

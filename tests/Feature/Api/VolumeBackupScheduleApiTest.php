@@ -528,6 +528,13 @@ it('saves monthly local snapshots and can stream them to a validated remote stor
     $this->withHeaders($this->headers)->getJson($path)->assertOk()
         ->assertJsonPath('full_backup_frequency', 'monthly');
 
+    foreach ([['frequency' => 'daily'], [...$schedule, 'full_backup_frequency' => 'every_run']] as $full) {
+        $this->withHeaders($this->headers)->putJson($path, $full)
+            ->assertOk()->assertJsonPath('backup_mode', 'full')->assertJsonPath('full_backup_frequency', 'every_run');
+    }
+    $this->withHeaders($this->headers)->putJson($path, ['frequency' => 'daily', 'full_backup_frequency' => 'weekly'])
+        ->assertOk()->assertJsonPath('backup_mode', 'incremental')->assertJsonPath('full_backup_frequency', 'weekly');
+
     $this->s3Storage->forceFill(['type' => 'webdav'])->save();
     $this->withHeaders($this->headers)->putJson($path, [
         ...$schedule, 'save_s3' => true, 'disable_local_backup' => true, 's3_storage_uuid' => $this->s3Storage->uuid,

@@ -691,7 +691,7 @@ it('counts archives and snapshots together at each destination when switching fo
         ->and($entry->s3Replicas()->where('s3_storage_id', $first->id)->sole()->s3_storage_deleted)->toBeTrue();
 });
 
-it('applies archive byte limits and snapshot age across format changes', function () {
+it('counts archive bytes and stored packs together across format changes', function () {
     [$backup] = createMultiDestinationVolumeBackup([
         'save_s3' => false, 'retention_amount_locally' => 0, 'retention_max_storage_locally' => 0.0000002,
         'backup_mode' => ScheduledVolumeBackup::MODE_INCREMENTAL,
@@ -699,6 +699,7 @@ it('applies archive byte limits and snapshot age across format changes', functio
     $first = str_repeat('a', 64);
     $second = str_repeat('b', 64);
     $runner = Mockery::mock(RunIncrementalVolumeBackup::class);
+    $runner->shouldReceive('repositoryBytes')->twice()->andReturn(60);
     $runner->shouldReceive('initialize')->twice();
     $runner->shouldReceive('capture')->twice()->andReturn(
         ['id' => $first, 'size' => 1000000, 'partial' => false],
@@ -725,6 +726,39 @@ it('applies archive byte limits and snapshot age across format changes', functio
 
     $this->assertModelMissing($archive);
     expect($backup->executions()->where('snapshot_id', $second)->sole()->local_storage_deleted)->toBeFalse();
+});
+
+it('remeasures shared packs after evicting the oldest point at each destination', function () {
+    [$backup, $remote, , $server] = createMultiDestinationVolumeBackup([
+        'backup_mode' => 'incremental', 'retention_amount_locally' => 0, 'retention_amount_s3' => 0,
+        'retention_max_storage_locally' => 1, 'retention_max_storage_s3' => 1,
+    ]);
+    $backup->syncS3Storages([$remote->id]);
+    $runner = Mockery::mock(RunIncrementalVolumeBackup::class);
+    app()->instance(RunIncrementalVolumeBackup::class, $runner);
+    $path = RunIncrementalVolumeBackup::repositoryPath('/data/coolify/backups/volumes/test/volume', $backup->uuid, 'local-'.$server->uuid, $backup->resticPassword(), null);
+    $points = collect(['a', 'b', 'c'])->map(function ($letter) use ($backup, $remote, $path) {
+        $id = str_repeat($letter, 64);
+        $point = $backup->executions()->create([
+            'backup_mode' => 'incremental', 'status' => 'success', 'size' => 1,
+            'repository_path' => $path, 'snapshot_id' => $id, 'local_repository' => true,
+        ]);
+        $point->s3Replicas()->create(['s3_storage_id' => $remote->id, 'snapshot_id' => $id, 's3_uploaded' => true]);
+
+        return $point;
+    });
+    $gib = 1024 ** 3;
+    $runner->shouldReceive('repositoryBytes')->withArgs(fn ($server, $storage) => $storage === null)
+        ->times(3)->andReturn(2 * $gib, 2 * $gib, $gib);
+    $runner->shouldReceive('repositoryBytes')->withArgs(fn ($server, $storage) => $storage?->is($remote))->once()->andReturn($gib);
+    foreach ($points->take(2) as $point) {
+        $runner->shouldReceive('forget')->once()->ordered()->withArgs(fn ($server, $storage, $path, $password, $name, $deadline, $ids) => $storage === null && $ids === [$point->snapshot_id]);
+    }
+    $runner->shouldReceive('prune')->twice();
+    app(PruneVolumeBackups::class)->handle($backup, $server, 'helper', time() + 60);
+
+    expect($points->map(fn ($point) => $point->fresh()->local_storage_deleted)->all())->toBe([true, true, false])
+        ->and($points->every(fn ($point) => ! $point->s3Replicas()->sole()->s3_storage_deleted))->toBeTrue();
 });
 
 it('reclaims packs from an interrupted capture in its original repository', function (bool $remote) {

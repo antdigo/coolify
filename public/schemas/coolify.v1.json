@@ -1216,12 +1216,13 @@
                             "full_backup_frequency": {
                                 "type": "string",
                                 "enum": [
+                                    "every_run",
                                     "once",
                                     "weekly",
                                     "monthly"
                                 ],
-                                "default": "once",
-                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -1241,8 +1242,7 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum local archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -1257,8 +1257,7 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -1701,12 +1700,13 @@
                             "full_backup_frequency": {
                                 "type": "string",
                                 "enum": [
+                                    "every_run",
                                     "once",
                                     "weekly",
                                     "monthly"
                                 ],
-                                "default": "once",
-                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -1726,8 +1726,7 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum local archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -1742,8 +1741,7 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -2277,12 +2275,13 @@
                             "full_backup_frequency": {
                                 "type": "string",
                                 "enum": [
+                                    "every_run",
                                     "once",
                                     "weekly",
                                     "monthly"
                                 ],
-                                "default": "once",
-                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -2302,8 +2301,7 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum local archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -2318,8 +2316,7 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -2863,12 +2860,13 @@
                             "full_backup_frequency": {
                                 "type": "string",
                                 "enum": [
+                                    "every_run",
                                     "once",
                                     "weekly",
                                     "monthly"
                                 ],
-                                "default": "once",
-                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -2888,8 +2886,7 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum local archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -2904,8 +2901,7 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -3437,12 +3433,13 @@
                             "full_backup_frequency": {
                                 "type": "string",
                                 "enum": [
+                                    "every_run",
                                     "once",
                                     "weekly",
                                     "monthly"
                                 ],
-                                "default": "once",
-                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -3462,8 +3459,7 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum local archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -3478,8 +3474,7 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -4023,12 +4018,13 @@
                             "full_backup_frequency": {
                                 "type": "string",
                                 "enum": [
+                                    "every_run",
                                     "once",
                                     "weekly",
                                     "monthly"
                                 ],
-                                "default": "once",
-                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -4048,8 +4044,7 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum local archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -4064,8 +4059,7 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -4585,12 +4579,13 @@
                             "full_backup_frequency": {
                                 "type": "string",
                                 "enum": [
+                                    "every_run",
                                     "once",
                                     "weekly",
                                     "monthly"
                                 ],
-                                "default": "once",
-                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -4610,8 +4605,7 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum local archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -4626,8 +4620,7 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -5147,12 +5140,13 @@
                             "full_backup_frequency": {
                                 "type": "string",
                                 "enum": [
+                                    "every_run",
                                     "once",
                                     "weekly",
                                     "monthly"
                                 ],
-                                "default": "once",
-                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -5172,8 +5166,7 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum local archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -5188,8 +5181,7 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -5697,12 +5689,13 @@
                             "full_backup_frequency": {
                                 "type": "string",
                                 "enum": [
+                                    "every_run",
                                     "once",
                                     "weekly",
                                     "monthly"
                                 ],
-                                "default": "once",
-                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -5722,8 +5715,7 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum local archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -5738,8 +5730,7 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -6253,12 +6244,13 @@
                             "full_backup_frequency": {
                                 "type": "string",
                                 "enum": [
+                                    "every_run",
                                     "once",
                                     "weekly",
                                     "monthly"
                                 ],
-                                "default": "once",
-                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -6278,8 +6270,7 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum local archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -6294,8 +6285,7 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -6779,12 +6769,13 @@
                             "full_backup_frequency": {
                                 "type": "string",
                                 "enum": [
+                                    "every_run",
                                     "once",
                                     "weekly",
                                     "monthly"
                                 ],
-                                "default": "once",
-                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -6804,8 +6795,7 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum local archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -6820,8 +6810,7 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999,
-                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
+                                "maximum": 9999999999
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
