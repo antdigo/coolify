@@ -1110,7 +1110,7 @@ it('creates a local scheduled backup for a persistent volume', function () {
         ->set('retentionAmountLocally', 5)
         ->set('retentionDaysLocally', 14)
         ->set('retentionMaxStorageLocally', 1.5)
-        ->set('stopDuringBackup', true)
+        ->set('keepContainersRunning', false)
         ->set('missingBackupNotificationDays', 3)
         ->call('save')
         ->assertDispatched('success');
@@ -1305,10 +1305,10 @@ it('saves the archive behavior immediately and the local copy with the S3 form',
     $s3Component->set('disableLocalBackup', true)->call('save')->assertDispatched('success');
     expect($backup->refresh()->disable_local_backup)->toBeTrue();
 
-    $generalComponent->set('stopDuringBackup', true)->call('instantSave')->assertDispatched('success');
+    $generalComponent->set('keepContainersRunning', false)->assertDispatched('success');
     expect($backup->refresh()->stop_during_backup)->toBeTrue();
 
-    $generalComponent->set('stopDuringBackup', false)->call('instantSave')->assertDispatched('success');
+    $generalComponent->set('keepContainersRunning', true)->assertDispatched('success');
     expect($backup->refresh()->stop_during_backup)->toBeFalse();
 });
 

@@ -15,11 +15,16 @@ class ScheduledVolumeBackup extends BaseModel
 {
     use HasS3Destinations;
 
+    public const string MODE_FULL = 'full';
+
+    public const string MODE_INCREMENTAL = 'incremental';
+
     public const int DEFAULT_TIMEOUT = 36000;
 
     protected $fillable = [
         'uuid',
         'backupable_type',
+        'backup_mode',
         'backupable_id',
         'team_id',
         's3_storage_id',

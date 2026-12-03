@@ -1,6 +1,7 @@
 <?php
 
 use App\Actions\Shared\DeleteScheduledVolumeBackup;
+use App\Actions\Shared\RunIncrementalVolumeBackup;
 use App\Jobs\VolumeBackupJob;
 use App\Jobs\VolumeBackupRecoveryJob;
 use App\Models\Application;
@@ -19,8 +20,10 @@ use App\Models\Team;
 use App\Notifications\Channels\DiscordChannel;
 use App\Notifications\Dto\DiscordMessage;
 use App\Notifications\VolumeBackup\BackupSuccess;
+use App\Services\HorizonNodeDrainer;
 use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Process;
@@ -467,4 +470,192 @@ it('rolls back all backup detachment changes when an execution update fails', fu
         ->and($databaseExecution->fresh()->s3_storage_deleted)->toBeFalse()
         ->and($replica->fresh()->s3_storage_deleted)->toBeFalse()
         ->and($execution->fresh()->s3_cleanup_pending)->toBeTrue();
+});
+
+it('retries delivery of the saved incremental snapshot without capturing the volume twice', function () {
+    [$backup, $primary, $secondary] = createMultiDestinationVolumeBackup(['backup_mode' => 'incremental']);
+    config(['constants.coolify.restic_backup_password' => str_repeat('x', 64)]);
+    $sourceId = str_repeat('a', 64);
+    $runner = Mockery::mock(RunIncrementalVolumeBackup::class);
+    $runner->shouldReceive('initialize')->once();
+    $runner->shouldReceive('capture')->once()->andReturn(['id' => $sourceId, 'size' => 123, 'partial' => false]);
+    $runner->shouldReceive('copy')->once()->andThrow(new RuntimeException('S3 offline'));
+    $runner->shouldReceive('copy')->once()->andReturn($sourceId);
+    app()->instance(RunIncrementalVolumeBackup::class, $runner);
+
+    (new VolumeBackupJob($backup))->handle();
+    $entry = $backup->executions()->sole();
+    expect($entry->canRetryDelivery())->toBeTrue()
+        ->and($entry->filename)->toBeNull()
+        ->and($entry->isDownloadable())->toBeFalse()
+        ->and($entry->s3Replicas->firstWhere('s3_storage_id', $primary->id)->snapshot_id)->toBe($sourceId);
+
+    (new VolumeBackupJob($backup->fresh(), null, $entry->id))->handle();
+
+    $entry = $backup->executions()->sole();
+    expect($entry->snapshot_id)->toBe($sourceId)
+        ->and($entry->message)->toBeNull()
+        ->and($entry->canRetryDelivery())->toBeFalse()
+        ->and($entry->s3Replicas->firstWhere('s3_storage_id', $secondary->id)->snapshot_id)->toBe($sourceId);
+});
+
+it('records incomplete snapshots without reporting a usable delivery', function () {
+    [$backup] = createMultiDestinationVolumeBackup(['backup_mode' => 'incremental']);
+    config(['constants.coolify.restic_backup_password' => str_repeat('x', 64)]);
+    $runner = Mockery::mock(RunIncrementalVolumeBackup::class);
+    $runner->shouldReceive('initialize')->once();
+    $runner->shouldReceive('capture')->once()->andReturn(['id' => str_repeat('e', 64), 'size' => 123, 'partial' => true]);
+    $runner->shouldNotReceive('copy');
+    app()->instance(RunIncrementalVolumeBackup::class, $runner);
+
+    (new VolumeBackupJob($backup))->handle();
+
+    $entry = $backup->executions()->sole();
+    expect($entry->status)->toBe('failed')
+        ->and($entry->source_incomplete)->toBeTrue()
+        ->and($entry->canRetryDelivery())->toBeFalse()
+        ->and($entry->hasLiveS3Copies())->toBeFalse();
+});
+
+it('retains the last good snapshot when a new capture is incomplete', function () {
+    [$backup] = createMultiDestinationVolumeBackup(['backup_mode' => 'incremental', 'retention_amount_s3' => 1]);
+    config(['constants.coolify.restic_backup_password' => str_repeat('x', 64)]);
+    $good = str_repeat('a', 64);
+    $partial = str_repeat('b', 64);
+    $runner = Mockery::mock(RunIncrementalVolumeBackup::class);
+    $runner->shouldReceive('initialize')->twice();
+    $runner->shouldReceive('capture')->twice()->andReturn(
+        ['id' => $good, 'size' => 123, 'partial' => false],
+        ['id' => $partial, 'size' => 32, 'partial' => true],
+    );
+    $runner->shouldReceive('copy')->once()->andReturn($good);
+    $runner->shouldNotReceive('forget');
+    app()->instance(RunIncrementalVolumeBackup::class, $runner);
+
+    (new VolumeBackupJob($backup))->handle();
+    (new VolumeBackupJob($backup->fresh()))->handle();
+
+    expect($backup->executions()->where('snapshot_id', $good)->sole()->hasLiveS3Copies())->toBeTrue();
+});
+
+it('retains the last good replica when the following delivery fails', function () {
+    [$backup, $primary, $secondary] = createMultiDestinationVolumeBackup(['backup_mode' => 'incremental', 'retention_amount_s3' => 1]);
+    config(['constants.coolify.restic_backup_password' => str_repeat('x', 64)]);
+    $first = str_repeat('a', 64);
+    $second = str_repeat('b', 64);
+    $runner = Mockery::mock(RunIncrementalVolumeBackup::class);
+    $runner->shouldReceive('initialize')->twice();
+    $runner->shouldReceive('capture')->twice()->andReturn(
+        ['id' => $first, 'size' => 123, 'partial' => false],
+        ['id' => $second, 'size' => 32, 'partial' => false],
+    );
+    $runner->shouldReceive('copy')->once()->andReturn($first);
+    $runner->shouldReceive('copy')->once()->andThrow(new RuntimeException('S3 offline'));
+    $runner->shouldReceive('prune')->once();
+    $runner->shouldReceive('forget')->once()->withArgs(
+        fn ($server, $storage, $path, $password, $name, $deadline, $ids) => $storage->id === $primary->id && $ids === [$first],
+    );
+    app()->instance(RunIncrementalVolumeBackup::class, $runner);
+
+    (new VolumeBackupJob($backup))->handle();
+    (new VolumeBackupJob($backup->fresh()))->handle();
+
+    $firstRun = $backup->executions()->where('snapshot_id', $first)->sole();
+    expect($firstRun->s3Replicas->firstWhere('s3_storage_id', $primary->id)->s3_storage_deleted)->toBeTrue()
+        ->and($firstRun->s3Replicas->firstWhere('s3_storage_id', $secondary->id)->s3_storage_deleted)->toBeFalse();
+});
+
+it('expires an abandoned weekly primary repository that never reported a snapshot', function () {
+    [$backup, $primary, $secondary] = createMultiDestinationVolumeBackup(['backup_mode' => 'incremental']);
+    $master = str_repeat('x', 64);
+    config(['constants.coolify.restic_backup_password' => $master, 'constants.coolify.restic_backup_weekly' => true]);
+    $oldPath = RunIncrementalVolumeBackup::repositoryPath($backup->uuid, $primary->uuid, hash_hmac('sha256', $backup->uuid, $master), now()->subWeeks(6));
+    $old = $backup->executions()->create([
+        'backup_mode' => 'incremental', 'status' => 'failed', 'repository_path' => $oldPath, 's3_storage_id' => $primary->id,
+    ]);
+    $old->s3Replicas()->create(['s3_storage_id' => $primary->id]);
+    $old->s3Replicas()->create(['s3_storage_id' => $secondary->id]);
+    $runner = Mockery::mock(RunIncrementalVolumeBackup::class);
+    $runner->shouldReceive('initialize')->once();
+    $runner->shouldReceive('capture')->once()->andReturn(['id' => str_repeat('a', 64), 'size' => 123, 'partial' => false]);
+    $runner->shouldReceive('copy')->once()->andReturn(str_repeat('a', 64));
+    $runner->shouldReceive('expireWeek')->once()->withArgs(
+        fn ($server, $storage, $path) => $storage->id === $primary->id && $path === $oldPath,
+    );
+    app()->instance(RunIncrementalVolumeBackup::class, $runner);
+
+    (new VolumeBackupJob($backup))->handle();
+
+    expect($old->s3Replicas()->where('s3_storage_id', $primary->id)->sole()->s3_storage_deleted)->toBeTrue()
+        ->and($old->s3Replicas()->where('s3_storage_id', $secondary->id)->sole()->s3_storage_deleted)->toBeFalse();
+});
+
+it('records forgotten snapshots before retrying pack reclamation', function () {
+    [$backup, $primary] = createMultiDestinationVolumeBackup(['backup_mode' => 'incremental', 'retention_amount_s3' => 1]);
+    $backup->syncS3Storages([$primary->id]);
+    config(['constants.coolify.restic_backup_password' => str_repeat('x', 64)]);
+    $first = str_repeat('a', 64);
+    $second = str_repeat('b', 64);
+    $third = str_repeat('c', 64);
+    $runner = Mockery::mock(RunIncrementalVolumeBackup::class);
+    $runner->shouldReceive('initialize')->times(3);
+    $runner->shouldReceive('capture')->times(3)->andReturn(
+        ['id' => $first, 'size' => 123, 'partial' => false],
+        ['id' => $second, 'size' => 32, 'partial' => false],
+        ['id' => $third, 'size' => 32, 'partial' => false],
+    );
+    $runner->shouldReceive('forget')->once()->withArgs(fn (...$args) => end($args) === [$first]);
+    $runner->shouldReceive('forget')->once()->withArgs(fn (...$args) => end($args) === [$second]);
+    $runner->shouldReceive('prune')->once()->andThrow(new RuntimeException('deadline'));
+    $runner->shouldReceive('prune')->once();
+    app()->instance(RunIncrementalVolumeBackup::class, $runner);
+
+    (new VolumeBackupJob($backup))->handle();
+    (new VolumeBackupJob($backup->fresh()))->handle();
+
+    $oldReplica = $backup->executions()->where('snapshot_id', $first)->sole()->s3Replicas()->sole();
+    expect($oldReplica->s3_storage_deleted)->toBeTrue()
+        ->and($oldReplica->prune_pending)->toBeTrue()
+        ->and($backup->executions()->where('snapshot_id', $second)->sole()->message)->toContain('Snapshot retention failed');
+
+    (new VolumeBackupJob($backup->fresh()))->handle();
+
+    expect($oldReplica->fresh()->prune_pending)->toBeFalse();
+});
+
+it('recovers a usable primary receipt when the worker dies during delivery', function () {
+    [$backup, $primary, $secondary] = createMultiDestinationVolumeBackup(['backup_mode' => 'incremental']);
+    $id = str_repeat('5', 64);
+    $entry = $backup->executions()->create([
+        'backup_mode' => 'incremental', 'status' => 'running', 'snapshot_id' => $id,
+        's3_storage_id' => $primary->id, 'local_storage_deleted' => true,
+    ]);
+    $entry->s3Replicas()->create(['s3_storage_id' => $primary->id, 'snapshot_id' => $id, 's3_uploaded' => true]);
+    $entry->s3Replicas()->create(['s3_storage_id' => $secondary->id]);
+
+    (new VolumeBackupJob($backup))->failed(new RuntimeException('worker timed out'));
+
+    expect($entry->fresh()->canRetryDelivery())->toBeTrue();
+});
+
+it('reschedules only delivery of a saved snapshot when draining a Horizon worker', function () {
+    Bus::fake();
+    [$backup, $primary, $secondary] = createMultiDestinationVolumeBackup(['backup_mode' => 'incremental']);
+    $id = str_repeat('5', 64);
+    $entry = $backup->executions()->create([
+        'backup_mode' => 'incremental', 'status' => 'running', 'snapshot_id' => $id,
+        's3_storage_id' => $primary->id, 'local_storage_deleted' => true,
+    ]);
+    $entry->s3Replicas()->create(['s3_storage_id' => $primary->id, 'snapshot_id' => $id, 's3_uploaded' => true]);
+    $entry->s3Replicas()->create(['s3_storage_id' => $secondary->id]);
+    $drainer = app(HorizonNodeDrainer::class);
+    $restart = new ReflectionMethod($drainer, 'restartCronRun');
+
+    $restart->invoke($drainer, [
+        'kind' => 'volume-backup', 'resource' => 'app-data', 'execution' => $entry,
+        'restart' => fn () => throw new RuntimeException('An existing snapshot must not be captured again'),
+    ]);
+
+    Bus::assertDispatched(VolumeBackupJob::class, fn ($job) => $job->retryExecutionId === $entry->id);
+    expect($entry->fresh()->canRetryDelivery())->toBeTrue();
 });

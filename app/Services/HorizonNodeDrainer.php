@@ -372,6 +372,23 @@ class HorizonNodeDrainer
     private function restartCronRun(array $run): array
     {
         $execution = $run['execution']->fresh();
+        if ($execution instanceof ScheduledVolumeBackupExecution && $execution->hasUsablePrimarySnapshot()) {
+            if ($execution->status !== 'success') {
+                $execution->update([
+                    'status' => 'success',
+                    'message' => self::MOVED_MESSAGE,
+                    'finished_at' => $execution->finished_at ?? now(),
+                ]);
+            }
+            if ($execution->canRetryDelivery()) {
+                VolumeBackupJob::dispatch($execution->scheduledVolumeBackup, null, $execution->id);
+
+                return $this->item($run['kind'], $run['resource'], $execution->uuid, 'snapshot delivery queued again');
+            }
+
+            return $this->item($run['kind'], $run['resource'], $execution->uuid, null, 'The saved snapshot has no pending delivery.');
+        }
+
         if ($execution && ! in_array($execution->status, ['running', 'failed'], true)) {
             return $this->item($run['kind'], $run['resource'], $execution->uuid, null, "Ended with status {$execution->status} before it was stopped.");
         }

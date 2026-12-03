@@ -103,6 +103,13 @@ class Resources extends Component
             ->whereKey($backupId)
             ->firstOrFail();
 
+        if ($backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL
+            && ! $backup->selectedS3Storages()->contains(fn (S3Storage $storage) => $storage->id !== $this->storage->id && $storage->supportsIncrementalVolumeBackup())) {
+            $this->dispatch('error', 'Incremental backups require an S3 destination.');
+
+            return;
+        }
+
         $changedFields = $this->replaceStorage($backup, null);
 
         $this->auditVolumeBackupUpdated($backup, $changedFields);
@@ -140,6 +147,12 @@ class Resources extends Component
         }
 
         $this->authorize('update', $newStorage);
+
+        if ($backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL && ! $newStorage->supportsIncrementalVolumeBackup()) {
+            $this->dispatch('error', 'Select a usable S3 destination for incremental backups.');
+
+            return;
+        }
 
         $changedFields = $this->replaceStorage($backup, $newStorage->id);
 
@@ -250,7 +263,7 @@ class Resources extends Component
 
         $allStorages = S3Storage::where('team_id', $this->storage->team_id)
             ->orderBy('name')
-            ->get(['id', 'name', 'is_usable']);
+            ->get(['id', 'name', 'type', 'is_usable', 'endpoint', 'skip_tls_verification']);
 
         $volumeBackups = $this->backupsUsingStorage(ScheduledVolumeBackup::query())
             ->where('save_s3', true)

@@ -198,6 +198,9 @@ class ServerTransferBundle
 
         foreach (self::items(data_get($bundle, 'volume_backups')) as $i => $backup) {
             self::checkCron($errors, "volume_backups.{$i}.frequency", $backup['frequency'] ?? null);
+            if (array_key_exists('backup_mode', $backup) && ! in_array($backup['backup_mode'], ['full', 'incremental'], true)) {
+                $errors[] = "volume_backups.{$i}.backup_mode must be full or incremental.";
+            }
         }
 
         foreach (self::items(data_get($bundle, 'projects')) as $p => $project) {

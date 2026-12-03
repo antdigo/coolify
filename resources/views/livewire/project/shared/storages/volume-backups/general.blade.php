@@ -2,7 +2,7 @@
     <x-unsaved-bar action="save" />
 
     <x-application.settings-section title="Backup schedule"
-        description="Choose when this storage is archived and how long each backup may run.">
+        description="Choose what kind of backup to run, when it runs, and its maximum runtime.">
         <x-slot:actions>
             {{-- Below xl the header bar is hidden, so keep the buttons here. --}}
             <div @class(['flex items-center gap-2', 'xl:hidden' => $actionsInHeader && $backup])>
@@ -27,16 +27,23 @@
         </div>
 
         <x-callout type="warning" title="File-level consistency">
-            Archives created while the application writes to this storage can be inconsistent. Stopping containers
-            during the archive is safer, but briefly interrupts the application.
-            <div class="mt-4">
-                <x-forms.listbox id="stopDuringBackup" label="Archive behavior" live onChange="instantSave"
-                    :options="[
-                        ['value' => false, 'label' => 'Keep containers running'],
-                        ['value' => true, 'label' => 'Stop containers during archive'],
-                    ]" />
+            Backups made while the application writes to this storage can be inconsistent. Stopping containers
+            improves consistency and briefly interrupts the application.
+            <div class="mt-3">
+                <x-forms.checkbox id="keepContainersRunning" label="Keep containers running" live
+                    :checked="$keepContainersRunning" canGate="manageBackups" :canResource="$resource" />
             </div>
         </x-callout>
+
+        <div class="mt-4 max-w-md">
+            <x-forms.listbox id="backupMode" label="Backup mode" live onChange="instantSave"
+                canGate="manageBackups" :canResource="$resource"
+                helper="Full backups create an archive each time. Incremental backups store snapshots in S3 and reuse data already in the repository."
+                :options="[
+                    ['value' => 'full', 'label' => 'Full archive'],
+                    ['value' => 'incremental', 'label' => 'Incremental snapshot'],
+                ]" />
+        </div>
 
         <div class="mt-4 grid gap-4 lg:grid-cols-2">
             <x-forms.input id="frequency" label="Frequency" required

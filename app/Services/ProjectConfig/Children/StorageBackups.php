@@ -26,6 +26,7 @@ class StorageBackups implements ChildRecords
     private const FIELDS = [
         'frequency' => ['frequency', null, 'string'],
         'enabled' => ['enabled', true, 'boolean'],
+        'backup_mode' => ['backup_mode', ScheduledVolumeBackup::MODE_FULL, 'string'],
         'save_s3' => ['save_s3', false, 'boolean'],
         'disable_local_backup' => ['disable_local_backup', false, 'boolean'],
         'stop_during_backup' => ['stop_during_backup', false, 'boolean'],
@@ -38,6 +39,8 @@ class StorageBackups implements ChildRecords
         'timeout' => ['timeout', ScheduledVolumeBackup::DEFAULT_TIMEOUT, 'integer'],
         'missing_backup_notification_days' => ['missing_backup_notification_days', 0, 'integer'],
     ];
+
+    private const MODES = [ScheduledVolumeBackup::MODE_FULL, ScheduledVolumeBackup::MODE_INCREMENTAL];
 
     /** file key => [minimum, maximum], the same limits as the API */
     private const RANGES = [
@@ -171,6 +174,11 @@ class StorageBackups implements ChildRecords
                 [$properties[$path]['minimum'], $properties[$path]['maximum']] = self::RANGES[$path];
             }
         }
+        $properties['backup_mode'] += [
+            'enum' => self::MODES,
+            'default' => ScheduledVolumeBackup::MODE_FULL,
+            'description' => 'Incremental backups require save_s3 and destinations that use the S3 protocol.',
+        ];
         ksort($properties);
 
         return [
@@ -196,7 +204,15 @@ class StorageBackups implements ChildRecords
             if (! validate_cron_expression((string) ($entry['frequency'] ?? ''))) {
                 $errors[] = new ConfigError("{$path}.frequency", 'Use a valid cron or human expression.');
             }
+            $mode = array_key_exists('backup_mode', $entry) ? $entry['backup_mode'] : ScheduledVolumeBackup::MODE_FULL;
+            if (! in_array($mode, self::MODES, true)) {
+                $errors[] = new ConfigError("{$path}.backup_mode", 'Use full or incremental.');
+            }
+            $incremental = $mode === ScheduledVolumeBackup::MODE_INCREMENTAL;
             $saveS3 = (bool) ($entry['save_s3'] ?? false);
+            if ($incremental && ! $saveS3) {
+                $errors[] = new ConfigError("{$path}.save_s3", 'Incremental backups require S3 storage.');
+            }
             if (($entry['disable_local_backup'] ?? false) && ! $saveS3) {
                 $errors[] = new ConfigError("{$path}.disable_local_backup", 'Local backups can only be disabled when S3 backups are enabled.');
             }
@@ -206,8 +222,13 @@ class StorageBackups implements ChildRecords
             }
             foreach ($storages as $name) {
                 $message = NamedCredentials::error('s3_storage', (string) $name, $teamId);
-                if ($message === null && ! NamedCredentials::find('s3_storage', (string) $name, $teamId)->is_usable) {
-                    $message = "The S3 storage \"{$name}\" is not usable. Test its connection in Coolify.";
+                if ($message === null) {
+                    $storage = NamedCredentials::find('s3_storage', (string) $name, $teamId);
+                    if (! $incremental && ! $storage?->is_usable) {
+                        $message = "The S3 storage \"{$name}\" is not usable. Test its connection in Coolify.";
+                    } elseif ($incremental && ! $storage?->supportsIncrementalVolumeBackup()) {
+                        $message = "The storage \"{$name}\" must use the S3 protocol for incremental backups.";
+                    }
                 }
                 if ($message !== null) {
                     $errors[] = new ConfigError("{$path}.s3_storage", $message);

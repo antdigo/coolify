@@ -12,6 +12,8 @@ class VolumeBackupS3Replica extends Model
 {
     protected $fillable = [
         'execution_id',
+        'snapshot_id',
+        'prune_pending',
         's3_storage_id',
         's3_uploaded',
         's3_storage_deleted',
@@ -21,6 +23,7 @@ class VolumeBackupS3Replica extends Model
     protected function casts(): array
     {
         return [
+            'prune_pending' => 'boolean',
             's3_uploaded' => 'boolean',
             's3_storage_deleted' => 'boolean',
         ];

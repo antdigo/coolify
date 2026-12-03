@@ -20384,6 +20384,13 @@ components:
         enabled:
           type: boolean
           default: true
+        backup_mode:
+          description: 'Full archives or incremental snapshots. Incremental mode requires save_s3 and destinations that use the S3 protocol.'
+          type: string
+          default: full
+          enum:
+            - full
+            - incremental
         save_s3:
           type: boolean
           default: false
@@ -20456,6 +20463,7 @@ components:
         - storage_type
         - frequency
         - enabled
+        - backup_mode
         - save_s3
         - disable_local_backup
         - stop_during_backup
@@ -20484,6 +20492,11 @@ components:
           type: string
         enabled:
           type: boolean
+        backup_mode:
+          type: string
+          enum:
+            - full
+            - incremental
         save_s3:
           type: boolean
         disable_local_backup:

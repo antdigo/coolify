@@ -241,6 +241,8 @@ test('every exported value arrives unchanged on the target', function () {
         Environment::class => ['canvas_positions'],
     ];
     $values = [
+        // The incremental volume fixture needs a compatible S3 destination after the fuzzed round trip.
+        S3Storage::class => ['type' => 's3', 'endpoint' => 'https://s3.fuzz.example.test', 'skip_tls_verification' => false],
         Server::class => ['proxy' => ['type' => 'TRAEFIK', 'status' => 'running', 'redirect_enabled' => false, 'redirect_url' => 'https://fuzz.example.test', 'unknown_host_status' => 404]],
         // The import accepts only valid host key lines.
         ServerSetting::class => ['ssh_host_key' => 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKgKlP9E2JBLjQ8DDxZUaI5vOJlvo8Uv06UAyqDbyC2I'],

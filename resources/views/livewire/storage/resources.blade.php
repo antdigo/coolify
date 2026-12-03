@@ -129,10 +129,11 @@
                         $targetType = $backup->targetType();
                         $resource = $backup->targetResource();
                         $resourceName = $resource?->human_name ?? $resource?->name;
-                        $storageOptions = $allStorages->map(fn ($s3) => [
+                        $incremental = $backup->backup_mode === \App\Models\ScheduledVolumeBackup::MODE_INCREMENTAL;
+                        $storageOptions = $allStorages->filter(fn ($s3) => ! $incremental || $s3->supportsIncrementalVolumeBackup())->map(fn ($s3) => [
                             'value' => $s3->id,
-                            'label' => $s3->name.($s3->is_usable ? '' : ' (unusable)'),
-                            'disabled' => ! $s3->is_usable,
+                            'label' => $s3->name.($s3->is_usable ? '' : ($incremental ? ' (prefix checked at run time)' : ' (unusable)')),
+                            'disabled' => ! $incremental && ! $s3->is_usable,
                         ])->values()->all();
                     @endphp
                     <div
@@ -159,7 +160,7 @@
                             <x-modal-confirmation title="Remove this storage from the backup schedule?"
                                 submitAction="disableVolumeS3({{ $backup->id }})" :confirmWithText="false"
                                 :confirmWithPassword="false" step2ButtonText="Remove storage"
-                                :actions="['Backups from this schedule will no longer be uploaded to this storage. S3 backup turns off when no other storage remains.']">
+                                :actions="[$incremental ? 'This schedule must keep an S3 destination.' : 'Backups from this schedule will no longer be uploaded to this storage. S3 backup turns off when no other storage remains.']">
                                 <x-slot:trigger>
                                     <button type="button"
                                         class="icon-button shrink-0 text-red-500 hover:text-red-600 dark:text-red-400 dark:hover:text-red-300"

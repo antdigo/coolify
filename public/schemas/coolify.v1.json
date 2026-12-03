@@ -1195,6 +1195,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -1520,6 +1529,9 @@
                                     "null"
                                 ]
                             },
+                            "domain_endpoints": {
+                                "type": "object"
+                            },
                             "domain_port_overrides": {
                                 "type": "object"
                             },
@@ -1656,6 +1668,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -2211,6 +2232,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -2776,6 +2806,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -3329,6 +3368,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -3894,6 +3942,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -4435,6 +4492,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -4976,6 +5042,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -5505,6 +5580,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -6040,6 +6124,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -6545,6 +6638,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },

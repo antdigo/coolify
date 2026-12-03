@@ -243,6 +243,15 @@ class S3Storage extends BaseModel
         return $this->storageType() === BackupStorageType::S3;
     }
 
+    public function supportsIncrementalVolumeBackup(): bool
+    {
+        $endpoint = parse_url(rtrim((string) $this->endpoint, '/'));
+
+        return $this->isS3() && ! $this->skip_tls_verification && is_array($endpoint)
+            && in_array($endpoint['scheme'] ?? null, ['http', 'https'], true) && isset($endpoint['host'])
+            && ! array_intersect(['path', 'user', 'pass', 'query', 'fragment'], array_keys($endpoint));
+    }
+
     /**
      * The type of the storage. A model without the `type` attribute (a partial select, or raw attributes) is an S3
      * storage, as every storage was before other types existed.

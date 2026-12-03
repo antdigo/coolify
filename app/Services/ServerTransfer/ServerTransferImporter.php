@@ -2635,7 +2635,14 @@ class ServerTransferImporter
                 $uuid = new_public_id();
             }
 
+            $mode = data_get($backupPayload, 'backup_mode', ScheduledVolumeBackup::MODE_FULL);
             $s3Ids = $this->importedBackupS3StorageIds($backupPayload);
+            if ($mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
+                $s3Ids = S3Storage::query()->whereIn('id', $s3Ids)->get()
+                    ->filter(fn (S3Storage $storage) => $storage->supportsIncrementalVolumeBackup())
+                    ->sortBy(fn (S3Storage $storage) => array_search($storage->id, $s3Ids, true))
+                    ->pluck('id')->all();
+            }
             $s3Id = $s3Ids[0] ?? null;
             $this->warnAboutMissingS3Storage($backupPayload, $s3Id, 'volume '.($volume->name ?? $volume->mount_path));
 
@@ -2643,10 +2650,11 @@ class ServerTransferImporter
                 'uuid' => $uuid,
                 'backupable_type' => $volume->getMorphClass(),
                 'backupable_id' => $volume->id,
+                'backup_mode' => $mode,
                 'team_id' => $teamId,
                 's3_storage_id' => $s3Id,
                 'frequency' => data_get($backupPayload, 'frequency'),
-                'enabled' => (bool) data_get($backupPayload, 'enabled', true),
+                'enabled' => (bool) data_get($backupPayload, 'enabled', true) && ($mode !== ScheduledVolumeBackup::MODE_INCREMENTAL || $s3Id !== null),
                 'save_s3' => (bool) data_get($backupPayload, 'save_s3', false) && $s3Id !== null,
                 'disable_local_backup' => (bool) data_get($backupPayload, 'disable_local_backup', false),
                 'stop_during_backup' => (bool) data_get($backupPayload, 'stop_during_backup', false),

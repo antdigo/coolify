@@ -49,7 +49,9 @@ class VolumeBackups extends Component
 
     public bool $disableLocalBackup = false;
 
-    public bool $stopDuringBackup = false;
+    public string $backupMode = ScheduledVolumeBackup::MODE_FULL;
+
+    public bool $keepContainersRunning = true;
 
     /** @var array<int, int|string> */
     public array $s3StorageIds = [];
@@ -105,7 +107,8 @@ class VolumeBackups extends Component
             'enabled' => ['required', 'boolean'],
             'saveToS3' => ['required', 'boolean'],
             'disableLocalBackup' => ['required', 'boolean'],
-            'stopDuringBackup' => ['required', 'boolean'],
+            'backupMode' => ['required', 'in:'.ScheduledVolumeBackup::MODE_FULL.','.ScheduledVolumeBackup::MODE_INCREMENTAL],
+            'keepContainersRunning' => ['required', 'boolean'],
             's3StorageIds' => ['array'],
             'retentionAmountLocally' => ['required', 'integer', 'min:0', 'max:10000'],
             'retentionDaysLocally' => ['required', 'integer', 'min:0'],
@@ -122,6 +125,7 @@ class VolumeBackups extends Component
     {
         $this->authorize('view', $this->resource);
         $this->backup = $this->storage->scheduledBackups()->first();
+        $this->backupMode = $this->backup?->backup_mode ?? ScheduledVolumeBackup::MODE_FULL;
         $this->availableS3Storages = $this->selectableS3Storages()->orderBy('name')->get();
         $server = $this->backup?->server() ?? data_get($this->resource, 'destination.server');
         $this->timezone = data_get($server, 'settings.server_timezone', 'Instance timezone');
@@ -131,7 +135,7 @@ class VolumeBackups extends Component
             $this->enabled = $this->backup->enabled;
             $this->saveToS3 = $this->backup->save_s3;
             $this->disableLocalBackup = $this->backup->disable_local_backup;
-            $this->stopDuringBackup = $this->backup->stop_during_backup;
+            $this->keepContainersRunning = ! $this->backup->stop_during_backup;
             $selectedIds = $this->backup->selectedS3Storages()->pluck('id');
             $this->s3StorageIds = ($selectedIds->isNotEmpty() ? $selectedIds : $this->availableS3Storages->take(1)->pluck('id'))->all();
             $this->retentionAmountLocally = $this->backup->retention_amount_locally;
@@ -164,6 +168,19 @@ class VolumeBackups extends Component
         $this->save();
     }
 
+    public function updatedKeepContainersRunning(): void
+    {
+        $this->instantSave();
+    }
+
+    public function updatedBackupMode(): void
+    {
+        $this->availableS3Storages = $this->selectableS3Storages()->orderBy('name')->get();
+        if ($this->backupMode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
+            $this->s3StorageIds = $this->selectedS3Storages()->filter(fn (S3Storage $storage) => $storage->supportsIncrementalVolumeBackup())->pluck('id')->all();
+        }
+    }
+
     public function updatedS3StorageIds(): void
     {
         $this->authorize('manageBackups', $this->resource);
@@ -172,7 +189,6 @@ class VolumeBackups extends Component
             return;
         }
 
-        $this->resetErrorBag('s3StorageIds');
         $this->backup = $this->persistBackup($this->enabled);
         $this->dispatch('success', 'S3 storages updated.');
     }
@@ -181,7 +197,13 @@ class VolumeBackups extends Component
     {
         $this->authorize('manageBackups', $this->resource);
 
-        if (! $this->saveToS3 && $this->selectedS3StorageIds()->isEmpty()) {
+        if ($this->saveToS3 && $this->backupMode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
+            $this->addError('saveToS3', 'Incremental backups require S3 storage.');
+
+            return;
+        }
+
+        if (! $this->saveToS3 && $this->selectedS3Storages()->isEmpty()) {
             $this->dispatch('error', 'Select a usable S3 storage before enabling S3 backups.');
 
             return;
@@ -285,6 +307,7 @@ class VolumeBackups extends Component
         $this->authorize('delete', $this->resource);
 
         $deletedCount = $this->backup?->executions()
+            ->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)
             ->where('status', 'failed')
             ->where('stop_recovery_pending', false)
             ->where('s3_cleanup_pending', false)
@@ -304,6 +327,7 @@ class VolumeBackups extends Component
         $this->authorize('delete', $this->resource);
 
         $deletedCount = $this->backup?->executions()
+            ->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)
             ->where('local_storage_deleted', true)
             ->where('stop_recovery_pending', false)
             ->where('s3_cleanup_pending', false)
@@ -345,13 +369,32 @@ class VolumeBackups extends Component
         $this->dispatch('success', 'Backup recovery queued.');
     }
 
+    public function retryDelivery(int $executionId): void
+    {
+        $this->authorize('manageBackups', $this->resource);
+
+        $execution = $this->backup?->executions()->with('s3Replicas')->find($executionId);
+        if (! $execution?->canRetryDelivery()) {
+            $this->dispatch('error', 'No failed snapshot deliveries can be retried for this backup execution.');
+
+            return;
+        }
+
+        VolumeBackupJob::dispatch($this->backup, null, $executionId);
+        auditLog('ui.volume_backup.delivery_retried', [
+            ...$this->auditContext($this->backup->uuid),
+            'execution_uuid' => $execution->uuid,
+        ]);
+        $this->dispatch('success', 'Snapshot delivery retry queued.');
+    }
+
     public function downloadBackup(int $executionId): void
     {
         $this->authorize('manageBackups', $this->resource);
 
         $execution = $this->backup?->executions()->whereKey($executionId)->first();
-        if (! $execution) {
-            $this->dispatch('error', 'Backup execution not found.');
+        if (! $execution || $execution->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
+            $this->dispatch('error', 'Backup archive not found.');
 
             return;
         }
@@ -376,8 +419,8 @@ class VolumeBackups extends Component
         }
 
         $execution = $this->backup?->executions()->whereKey($executionId)->first();
-        if (! $execution) {
-            $this->dispatch('error', 'Backup execution not found.');
+        if (! $execution || $execution->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
+            $this->dispatch('error', 'Backup archive not found.');
 
             return false;
         }
@@ -420,6 +463,10 @@ class VolumeBackups extends Component
 
         return view('livewire.project.shared.storages.volume-backups', [
             'executions' => $executions ?? collect(),
+            'hasArchiveExecutions' => in_array($this->section, ['executions', 'danger'], true)
+                && $this->backup?->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)->exists(),
+            'hasSnapshotExecutions' => $this->section === 'danger'
+                && $this->backup?->executions()->whereNotNull('snapshot_id')->exists(),
             'latestExecution' => $this->backup?->executions()->first(),
             's3Downloads' => $this->s3BackupDownloadsEnabled(),
             'deleteScheduleCheckboxes' => [
@@ -439,10 +486,25 @@ class VolumeBackups extends Component
             return false;
         }
 
-        if ($this->saveToS3 && $this->selectedS3StorageIds()->isEmpty()) {
-            $this->addError('s3StorageIds', 'Select at least one usable S3 storage owned by your team.');
+        if ($this->backupMode === ScheduledVolumeBackup::MODE_INCREMENTAL && ! $this->saveToS3) {
+            $this->addError('saveToS3', 'Incremental backups require S3 storage.');
 
             return false;
+        }
+
+        if ($this->saveToS3) {
+            $selectedStorages = $this->selectedS3Storages();
+            if ($selectedStorages->isEmpty()) {
+                $this->addError('s3StorageIds', 'Select at least one usable S3 storage owned by your team.');
+
+                return false;
+            }
+            if ($this->backupMode === ScheduledVolumeBackup::MODE_INCREMENTAL
+                && $selectedStorages->contains(fn (S3Storage $storage) => ! $storage->supportsIncrementalVolumeBackup())) {
+                $this->addError('s3StorageIds', 'Incremental backups require destinations that use the S3 protocol.');
+
+                return false;
+            }
         }
 
         $this->disableLocalBackup = $this->saveToS3 && $this->disableLocalBackup;
@@ -453,16 +515,18 @@ class VolumeBackups extends Component
     private function persistBackup(bool $enabled): ScheduledVolumeBackup
     {
         $backup = $this->storage->scheduledBackups()->firstOrNew();
-        if ($backup->newS3StorageIds($this->selectedS3StorageIds())->isNotEmpty()) {
+        $storageIds = $this->selectedS3Storages()->pluck('id');
+        if ($backup->newS3StorageIds($storageIds)->isNotEmpty()) {
             $this->authorize('useTeamCredentials', $this->resource);
         }
         $backup->fill([
             'team_id' => $this->resourceTeamId(),
             'frequency' => $this->frequency,
             'enabled' => $enabled,
+            'backup_mode' => $this->backupMode,
             'save_s3' => $this->saveToS3,
             'disable_local_backup' => $this->disableLocalBackup,
-            'stop_during_backup' => $this->stopDuringBackup,
+            'stop_during_backup' => ! $this->keepContainersRunning,
             'retention_amount_locally' => $this->retentionAmountLocally,
             'retention_days_locally' => $this->retentionDaysLocally,
             'retention_max_storage_locally' => $this->retentionMaxStorageLocally,
@@ -475,7 +539,6 @@ class VolumeBackups extends Component
         $changedFields = auditChangedFields($backup);
         $backup->save();
 
-        $storageIds = $this->selectedS3StorageIds();
         $previousStorageIds = $backup->s3Storages()->pluck('s3_storages.id')->sort()->values()->all();
         $backup->syncS3Storages($storageIds->all());
         $this->s3StorageIds = $storageIds->all();
@@ -528,16 +591,16 @@ class VolumeBackups extends Component
     /**
      * The submitted destinations that are selectable S3 storages of the resource's team. Others are dropped.
      *
-     * @return Collection<int, int>
+     * @return Collection<int, S3Storage>
      */
-    private function selectedS3StorageIds(): Collection
+    private function selectedS3Storages(): Collection
     {
         $submittedIds = collect($this->s3StorageIds)->map(fn ($id): int => (int) $id)->filter()->unique();
 
         return $this->selectableS3Storages()
             ->whereKey($submittedIds->all())
-            ->pluck('id')
-            ->sortBy(fn (int $id): int|false => $submittedIds->search($id))
+            ->get(['id', 'type', 'endpoint', 'skip_tls_verification'])
+            ->sortBy(fn (S3Storage $storage) => $submittedIds->search($storage->id))
             ->values();
     }
 
@@ -551,7 +614,8 @@ class VolumeBackups extends Component
 
         return S3Storage::query()
             ->where('team_id', $this->resourceTeamId())
-            ->where(fn (Builder $query) => $query->where('is_usable', true)->orWhereIn('id', $selectedIds));
+            ->when($this->backupMode !== ScheduledVolumeBackup::MODE_INCREMENTAL,
+                fn (Builder $query) => $query->where(fn (Builder $query) => $query->where('is_usable', true)->orWhereIn('id', $selectedIds)));
     }
 
     private function resourceTeamId(): int

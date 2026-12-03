@@ -481,3 +481,36 @@ it('does not read storage backup schedules of another team', function () {
         ->assertNotFound()
         ->assertJsonPath('message', 'Storage not found.');
 });
+
+it('accepts a prefix-scoped S3 destination for incremental volume backups', function () {
+    // Prefix-scoped S3 keys can fail the archive mode's bucket-root probe.
+    $this->s3Storage->update(['is_usable' => false]);
+    $path = "/api/v1/applications/{$this->application->uuid}/storages/{$this->volume->uuid}/backups";
+
+    $this->withHeaders($this->headers)->putJson($path, [
+        'frequency' => 'daily',
+        'backup_mode' => 'incremental',
+        'save_s3' => true,
+        's3_storage_uuid' => $this->s3Storage->uuid,
+    ])->assertCreated()->assertJsonPath('backup_mode', 'incremental');
+    $this->withHeaders($this->headers)->getJson($path)
+        ->assertOk()->assertJsonPath('backup_mode', 'incremental')->assertJsonPath('stop_during_backup', false);
+});
+
+it('rejects incremental volume backup schedules without usable S3 destinations', function () {
+    $path = "/api/v1/applications/{$this->application->uuid}/storages/{$this->volume->uuid}/backups";
+    $this->withHeaders($this->headers)->putJson($path, [
+        'frequency' => 'daily',
+        'backup_mode' => 'incremental',
+    ])->assertUnprocessable()->assertJsonValidationErrors('save_s3');
+
+    $this->s3Storage->forceFill(['type' => 'webdav'])->save();
+    $this->withHeaders($this->headers)->putJson($path, [
+        'frequency' => 'daily',
+        'backup_mode' => 'incremental',
+        'save_s3' => true,
+        's3_storage_uuid' => $this->s3Storage->uuid,
+    ])->assertUnprocessable()->assertJsonValidationErrors('s3_storage_uuid');
+
+    expect($this->volume->scheduledBackups()->exists())->toBeFalse();
+});

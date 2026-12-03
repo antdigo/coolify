@@ -298,3 +298,36 @@ it('keeps one schedule for a volume that two containers of a Compose service mou
     expect($revision->status->value)->toBe('applied', (string) $revision->error)
         ->and(ScheduledVolumeBackup::query()->exists())->toBeFalse();
 });
+
+it('round trips the incremental volume backup mode through Project Config', function () {
+    $desired = storageBackupsApp(['storage_backups' => ['app-data' => [...STORAGE_BACKUPS_SCHEDULE, 'backup_mode' => 'incremental']]]);
+
+    $revision = storageBackupsApply($desired);
+    expect($revision->status->value)->toBe('applied', (string) $revision->error)
+        ->and(ScheduledVolumeBackup::query()->sole()->backup_mode)->toBe('incremental');
+
+    $plan = storageBackupsPlan($desired);
+    expect($plan->errors)->toBe([])->and($plan->changes)->toBe([]);
+
+    $exported = app(ConfigExporter::class)->export($this->fx['environment']);
+    expect(data_get(json_decode(json_encode($exported), true), 'resources.api.storage_backups.app-data.backup_mode'))
+        ->toBe('incremental');
+});
+
+it('rejects invalid Project Config incremental backup settings', function () {
+    $other = storageBackupsS3($this->fx['team'], 'files');
+    $other->forceFill(['type' => 'webdav'])->save();
+
+    foreach ([
+        ['backup_mode' => 'unknown', 'expected_field' => 'backup_mode'],
+        ['backup_mode' => 'incremental', 'expected_field' => 'save_s3'],
+        ['backup_mode' => 'incremental', 'save_s3' => true, 'expected_field' => 's3_storage'],
+        ['backup_mode' => 'incremental', 'save_s3' => true, 's3_storage' => 'files', 'expected_field' => 's3_storage'],
+    ] as $entry) {
+        $expectedField = $entry['expected_field'];
+        unset($entry['expected_field']);
+        $plan = storageBackupsPlan(storageBackupsApp(['storage_backups' => ['app-data' => ['frequency' => 'daily', ...$entry]]]));
+
+        expect(array_map(fn ($error) => $error->path, $plan->errors))->toBe(["resources.api.storage_backups.app-data.{$expectedField}"]);
+    }
+});

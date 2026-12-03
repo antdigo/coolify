@@ -2,6 +2,7 @@
 
 namespace App\Jobs;
 
+use App\Actions\Shared\RunIncrementalVolumeBackup;
 use App\Events\BackupCreated;
 use App\Helpers\SshMultiplexingHelper;
 use App\Helpers\SshRetryHandler;
@@ -29,6 +30,7 @@ use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 
@@ -40,22 +42,32 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
     public int $timeout = ScheduledVolumeBackup::DEFAULT_TIMEOUT;
 
+    public ?int $retryExecutionId = null;
+
     private ?ScheduledVolumeBackupExecution $execution = null;
 
-    public function __construct(public ScheduledVolumeBackup $backup, public ?string $occurrenceUuid = null)
+    public function __construct(public ScheduledVolumeBackup $backup, public ?string $occurrenceUuid = null, ?int $retryExecutionId = null)
     {
+        $this->retryExecutionId = $retryExecutionId;
         $this->onQueue(crons_queue());
         $this->timeout = $backup->timeout ?? ScheduledVolumeBackup::DEFAULT_TIMEOUT;
+        if ($backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL || $this->retryExecutionId !== null) {
+            $this->timeout += 150;
+        }
     }
 
     public function middleware(): array
     {
-        return [
-            ScheduledJobDeliveryService::withoutOverlapping('volume-backup-'.$this->backup->id, $this->occurrenceUuid)
-                ->shared()
-                ->expireAfter($this->timeout + 60)
-                ->dontRelease(),
-        ];
+        $lock = ScheduledJobDeliveryService::withoutOverlapping('volume-backup-'.$this->backup->id, $this->occurrenceUuid)
+            ->shared()
+            ->expireAfter($this->timeout + 60);
+
+        return [$this->retryExecutionId === null ? $lock->dontRelease() : $lock->releaseAfter(20)];
+    }
+
+    public function retryUntil(): ?\DateTimeInterface
+    {
+        return $this->retryExecutionId === null ? null : now()->addSeconds($this->timeout + 60);
     }
 
     public static function lockKey(int $backupId): string
@@ -80,6 +92,12 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         }
 
         $destinations = $this->backup->save_s3 ? $this->backup->selectedS3Storages() : collect();
+        if ($this->backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL || $this->retryExecutionId !== null) {
+            $this->handleIncremental($server, $team, $destinations);
+
+            return;
+        }
+
         $this->execution = $this->backup->executions()->create([
             's3_storage_id' => $destinations->first()?->id,
         ]);
@@ -284,6 +302,278 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         }
     }
 
+    private function handleIncremental(Server $server, Team $team, Collection $destinations): void
+    {
+        $deadline = time() + ($this->backup->timeout ?? ScheduledVolumeBackup::DEFAULT_TIMEOUT);
+        $runner = app(RunIncrementalVolumeBackup::class);
+
+        if ($this->retryExecutionId !== null) {
+            $retry = $this->backup->executions()->with('s3Replicas.s3')->find($this->retryExecutionId);
+            if ($retry?->canRetryDelivery()) {
+                $this->execution = $retry;
+                $retry->forceFill(['status' => 'running', 'worker_host' => gethostname()])->save();
+                $warning = $this->deliverIncremental($runner, $server, $retry, $deadline);
+                $retry->update(['status' => 'success', 'message' => $warning]);
+                BackupCreated::dispatch($team->id);
+                $team->notify(new BackupSuccess($this->backup, $warning, $warning !== null));
+            }
+
+            return;
+        }
+
+        $primary = $destinations->first();
+        $this->execution = $this->backup->executions()->create([
+            'backup_mode' => ScheduledVolumeBackup::MODE_INCREMENTAL,
+            's3_storage_id' => $primary?->id,
+            'local_storage_deleted' => true,
+        ]);
+        BackupCreated::dispatch($team->id);
+
+        $completed = false;
+        try {
+            if (! $this->backup->save_s3 || ! $primary || $destinations->contains(fn (S3Storage $storage) => ! $storage->supportsIncrementalVolumeBackup() || $storage->team_id !== $team->id)) {
+                throw new \RuntimeException('Incremental backups require team S3 destinations with a base endpoint and certificate verification enabled.');
+            }
+            $timezone = $server->settings?->server_timezone ?: config('app.timezone');
+            $week = config('constants.coolify.restic_backup_weekly') ? now($timezone) : null;
+            $password = $this->incrementalPassword();
+            $path = RunIncrementalVolumeBackup::repositoryPath($this->backup->uuid, $primary->uuid, $password, $week);
+            $this->execution->update(['repository_path' => $path]);
+            foreach ($destinations as $storage) {
+                $this->execution->s3Replicas()->create(['s3_storage_id' => $storage->id]);
+            }
+
+            $source = $this->backup->sourcePath();
+            $target = $this->backup->backupable;
+            $sudo = $server->isNonRoot() ? 'sudo ' : '';
+            $verify = $target instanceof LocalPersistentVolume && blank($target->host_path)
+                ? $sudo.'docker volume inspect '.escapeshellarg($source).' >/dev/null'
+                : $sudo.'test -d '.escapeshellarg($source);
+            $name = 'volume-backup-'.$this->execution->uuid;
+            $runner->initialize($server, $primary, $path, $password, $name, $deadline);
+            $capture = $runner->capture(
+                $server, $primary, $path, $password, $name, $deadline,
+                $source, $verify, $this->backup->uuid,
+                function (string $command) use ($server, $source): string {
+                    if (! $this->backup->stop_during_backup) {
+                        return $command;
+                    }
+                    $containers = $this->containersUsingVolume($source, $server);
+                    if ($containers === []) {
+                        return $command;
+                    }
+
+                    $this->execution->update(['stop_recovery_pending' => true]);
+
+                    return $this->archiveWithStoppedContainers($command, $containers, VolumeBackupRecoveryJob::stateFile($this->execution), $server->isNonRoot());
+                },
+            );
+
+            if ($this->execution->stop_recovery_pending) {
+                VolumeBackupRecoveryJob::recover($this->execution);
+            }
+
+            $warning = $capture['partial'] ? 'Incomplete snapshot. Restic could not read some paths on the volume.' : null;
+            // Commit the primary snapshot before copying so a killed worker leaves a retryable receipt.
+            DB::transaction(function () use ($capture, $primary, $destinations, $warning): void {
+                $this->execution->update([
+                    'snapshot_id' => $capture['id'],
+                    'size' => $capture['size'],
+                    'source_incomplete' => $capture['partial'],
+                    'message' => $warning ?? ($destinations->count() > 1 ? 'Snapshot delivery pending.' : null),
+                ]);
+                $this->execution->s3Replicas()->where('s3_storage_id', $primary->id)->update([
+                    's3_uploaded' => ! $capture['partial'],
+                    'snapshot_id' => $capture['id'],
+                ]);
+                $this->execution->refreshS3Summary();
+            });
+            if (! $capture['partial']) {
+                $this->execution->load('s3Replicas.s3');
+                $warning = $this->deliverIncremental($runner, $server, $this->execution, $deadline);
+            }
+
+            try {
+                $this->expireIncremental($runner, $server, time() + 90, $week !== null);
+            } catch (Throwable $exception) {
+                $detail = $this->redact($exception->getMessage());
+                Log::channel('scheduled-errors')->warning('Incremental volume backup retention failed', [
+                    'backup_id' => $this->backup->id,
+                    'error' => $detail,
+                ]);
+                $retentionWarning = 'Snapshot retention failed: '.$detail;
+            }
+            $this->execution->update([
+                'status' => $capture['partial'] ? 'failed' : 'success',
+                'message' => trim(($warning ?? '').' '.($retentionWarning ?? '')) ?: null,
+            ]);
+            $completed = true;
+
+            if ($capture['partial']) {
+                $team->notify(new BackupFailed($this->backup, $warning));
+            } else {
+                $team->notify(new BackupSuccess($this->backup, $warning, $warning !== null));
+                if ($warning === null) {
+                    $this->notifyIfRecovered($team);
+                }
+            }
+        } finally {
+            $this->execution->update(['finished_at' => now()]);
+            if ($completed && $this->occurrenceUuid) {
+                app(ScheduledJobDeliveryService::class)->complete($this->occurrenceUuid, $this->job?->uuid() ?? $this->occurrenceUuid);
+            }
+            BackupCreated::dispatch($team->id);
+        }
+    }
+
+    private function deliverIncremental(
+        RunIncrementalVolumeBackup $runner, Server $server, ScheduledVolumeBackupExecution $execution, int $deadline,
+    ): ?string {
+        $primary = $execution->s3Replicas->firstWhere('s3_storage_id', $execution->s3_storage_id)?->s3;
+        $messages = [];
+        foreach ($execution->s3Replicas as $replica) {
+            if ($replica->s3_storage_id === $execution->s3_storage_id || $replica->s3_uploaded || $replica->s3_storage_deleted) {
+                continue;
+            }
+
+            try {
+                if ($execution->replicaPastLifecycle($replica)) {
+                    throw new \RuntimeException('The destination repository may have expired.');
+                }
+                if (! $primary?->supportsIncrementalVolumeBackup() || ! $replica->s3?->supportsIncrementalVolumeBackup()
+                    || $primary->team_id !== $this->backup->team_id || $replica->s3->team_id !== $this->backup->team_id) {
+                    throw new \RuntimeException('The S3 destination is no longer available.');
+                }
+                $id = $runner->copy(
+                    $server, $primary, $replica->s3, $execution->repository_path,
+                    'volume-backup-'.$execution->uuid, $deadline, $execution->snapshot_id,
+                );
+                $replica->update(['s3_uploaded' => true, 'snapshot_id' => $id, 'message' => null]);
+            } catch (Throwable $exception) {
+                $message = $this->redact($exception->getMessage());
+                $replica->update(['s3_uploaded' => false, 'message' => $message]);
+                $messages[] = $message;
+            }
+        }
+        $execution->refreshS3Summary();
+
+        return $messages === [] ? null : 'Snapshot delivery failed: '.implode(' ', array_unique($messages));
+    }
+
+    private function incrementalPassword(): string
+    {
+        $secret = config('constants.coolify.restic_backup_password');
+        if (! is_string($secret) || strlen($secret) < 32) {
+            throw new \RuntimeException('Set RESTIC_BACKUP_PASSWORD to a strong instance secret before running incremental backups.');
+        }
+
+        return hash_hmac('sha256', $this->backup->uuid, $secret);
+    }
+
+    private function expireIncremental(RunIncrementalVolumeBackup $runner, Server $server, int $deadline, bool $weekly): void
+    {
+        $password = $this->incrementalPassword();
+        $cutoff = $weekly
+            ? now($server->settings?->server_timezone ?: config('app.timezone'))->startOfWeek()->subWeeks(4)->format('o-\WW')
+            : null;
+        $liveReplicas = fn ($query) => $query
+            ->where('s3_storage_deleted', false)
+            ->when(! $weekly, fn ($query) => $query->whereNotNull('snapshot_id'));
+        $executions = $this->backup->executions()
+            ->where('backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL)
+            ->when(! $weekly, fn ($query) => $query->whereNotNull('snapshot_id')
+                ->where(fn ($query) => $query->where('status', 'success')->orWhere('source_incomplete', true)
+                    ->orWhere('id', $this->execution->id)))
+            ->where('repository_path', 'like', '%/'.substr(hash('sha256', $password), 0, 16).($weekly ? '/%' : ''))
+            ->when($weekly, fn ($query) => $query->whereRaw('substr(repository_path, length(repository_path) - 7) < ?', [$cutoff]))
+            ->whereHas('s3Replicas', function ($query) use ($liveReplicas, $weekly) {
+                $liveReplicas($query);
+                if ($weekly) {
+                    $query->whereColumn('volume_backup_s3_replicas.s3_storage_id', 'scheduled_volume_backup_executions.s3_storage_id');
+                }
+            })
+            ->with(['s3Replicas' => fn ($query) => $liveReplicas($query)->with('s3')])
+            ->orderByDesc('id')
+            ->get();
+
+        $replicas = $executions->flatMap(fn ($execution) => $execution->s3Replicas
+            ->filter(fn ($replica) => $replica->s3?->team_id === $this->backup->team_id)
+            ->map(fn ($replica) => ['replica' => $replica, 'execution' => $execution]));
+        if ($weekly) {
+            // Replicas have provider-managed lifecycle. Keep the current plus four completed weeks on the primary.
+            $replicas = $replicas->filter(function (array $item) use ($cutoff): bool {
+                $execution = $item['execution'];
+
+                return $item['replica']->s3_storage_id === $execution->s3_storage_id
+                    && preg_match('~/([0-9]{4}-W[0-9]{2})$~D', $execution->repository_path, $week)
+                    && $week[1] < $cutoff;
+            });
+        } else {
+            // A missing delivery must not evict the last usable copy at that destination.
+            $replicas = $replicas->groupBy(fn (array $item) => $item['replica']->s3_storage_id)
+                ->flatMap(function (Collection $items): Collection {
+                    $runs = $items->pluck('execution');
+                    $expired = $this->executionsOutsideRetention(
+                        $runs->where('source_incomplete', false), $this->backup->retention_amount_s3, $this->backup->retention_days_s3, 0,
+                    )->merge($this->executionsOutsideRetention(
+                        $runs->where('source_incomplete', true), 1, $this->backup->retention_days_s3, 0,
+                    ))->keyBy('id');
+
+                    return $items->filter(fn (array $item) => $expired->has($item['execution']->id));
+                });
+        }
+
+        $replicas = $replicas->groupBy(fn (array $item) => $item['replica']->s3_storage_id.'/'.$item['execution']->repository_path);
+        $name = 'volume-backup-'.$this->execution->uuid;
+        $errors = [];
+        foreach ($replicas as $group) {
+            $first = $group->first();
+            $groupDeadline = min($deadline, time() + 30);
+            try {
+                if ($weekly) {
+                    $runner->expireWeek($server, $first['replica']->s3, $first['execution']->repository_path, $name, $groupDeadline);
+                } else {
+                    $runner->forget(
+                        $server, $first['replica']->s3, $first['execution']->repository_path, $password,
+                        $name, $groupDeadline, $group->pluck('replica.snapshot_id')->all(),
+                    );
+                }
+                DB::transaction(function () use ($group, $weekly): void {
+                    foreach ($group as $item) {
+                        $item['replica']->update(['s3_storage_deleted' => true, 'prune_pending' => ! $weekly]);
+                        $item['execution']->refreshS3Summary();
+                    }
+                });
+            } catch (Throwable $exception) {
+                $errors[] = $exception->getMessage();
+            }
+        }
+
+        if (! $weekly) {
+            $pending = VolumeBackupS3Replica::query()
+                ->where('prune_pending', true)
+                ->whereHas('s3', fn ($query) => $query->where('team_id', $this->backup->team_id))
+                ->whereHas('execution', fn ($query) => $query->where('scheduled_volume_backup_id', $this->backup->id)
+                    ->where('repository_path', 'like', '%/'.substr(hash('sha256', $password), 0, 16)))
+                ->with(['s3', 'execution'])
+                ->get()
+                ->groupBy(fn (VolumeBackupS3Replica $replica) => $replica->s3_storage_id.'/'.$replica->execution->repository_path);
+            foreach ($pending as $group) {
+                $replica = $group->first();
+                try {
+                    $runner->prune($server, $replica->s3, $replica->execution->repository_path, $password, $name, min($deadline, time() + 30));
+                    VolumeBackupS3Replica::query()->whereKey($group->modelKeys())->update(['prune_pending' => false]);
+                } catch (Throwable $exception) {
+                    $errors[] = $exception->getMessage();
+                }
+            }
+        }
+
+        if ($errors !== []) {
+            throw new \RuntimeException(implode(' ', array_unique($errors)));
+        }
+    }
+
     /**
      * After a run without warning, tell the team once that a backup that failed before works again.
      */
@@ -317,8 +607,8 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
         $execution = $this->execution ?? $this->backup->executions()
             ->where('status', 'running')
-            ->latest('id')
-            ->first();
+            ->when($this->retryExecutionId !== null, fn ($query) => $query->whereKey($this->retryExecutionId))
+            ->latest('id')->first();
 
         if ($execution) {
             $recoveryError = $this->recoverIncompleteBackup($execution);
@@ -339,9 +629,9 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             }
 
             $execution->update([
-                'status' => 'failed',
+                'status' => $execution->hasUsablePrimarySnapshot() ? 'success' : 'failed',
                 'message' => $this->redact(($exception?->getMessage() ?? 'Volume backup timed out or was terminated.').$recoveryError),
-                'finished_at' => now(),
+                'finished_at' => $execution->finished_at ?? now(),
                 'filename' => $filename,
                 'local_storage_deleted' => $localStorageDeleted,
             ]);
@@ -407,22 +697,23 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
     /**
      * @param  array<int, string>  $containers
      */
-    private function archiveWithStoppedContainers(string $archiveCommand, array $containers, string $stateFile): string
+    private function archiveWithStoppedContainers(string $archiveCommand, array $containers, string $stateFile, bool $sudo = false): string
     {
         if ($containers === []) {
             return $archiveCommand;
         }
 
         $containerList = implode(' ', $containers);
+        $docker = $sudo ? 'sudo docker' : 'docker';
         $script = "set -eu\n"
             .'state_file='.escapeshellarg($stateFile)."\n"
             .": > \"\$state_file\"\n"
-            ."cleanup() { status=\$?; trap - EXIT HUP INT TERM; while IFS= read -r container; do docker start \"\$container\" >/dev/null || status=1; done < \"\$state_file\"; [ \$status -eq 0 ] && rm -f \"\$state_file\"; exit \$status; }\n"
+            ."cleanup() { status=\$?; trap - EXIT HUP INT TERM; while IFS= read -r container; do {$docker} start \"\$container\" >/dev/null || status=1; done < \"\$state_file\"; [ \$status -eq 0 ] && rm -f \"\$state_file\"; exit \$status; }\n"
             ."trap cleanup EXIT\n"
             ."trap 'exit 129' HUP\n"
             ."trap 'exit 130' INT\n"
             ."trap 'exit 143' TERM\n"
-            ."for container in {$containerList}; do echo \"\$container\" >> \"\$state_file\"; docker stop \"\$container\" >/dev/null; done\n"
+            ."for container in {$containerList}; do echo \"\$container\" >> \"\$state_file\"; {$docker} stop \"\$container\" >/dev/null; done\n"
             .$archiveCommand;
 
         return 'sh -c '.escapeshellarg($script);
@@ -617,7 +908,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             $this->backup->retention_days_locally,
             $this->backup->retention_max_storage_locally,
         )) {
-            $localExecutions = $this->backup->executions()
+            $localExecutions = $this->backup->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)
                 ->where('status', 'success')
                 ->where('local_storage_deleted', false)
                 ->get();
@@ -631,7 +922,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             $filenames = $localExecutions->pluck('filename')->filter()->all();
             if ($filenames !== []) {
                 deleteBackupsLocally($filenames, $server, throwError: true);
-                $this->backup->executions()->whereKey($localExecutions->pluck('id')->all())
+                $this->backup->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)->whereKey($localExecutions->pluck('id')->all())
                     ->update(['local_storage_deleted' => true]);
             }
         }
@@ -642,7 +933,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             $this->backup->retention_max_storage_s3,
         )) {
             $liveCopies = fn ($query) => $query->where('s3_uploaded', true)->where('s3_storage_deleted', false);
-            $s3Executions = $this->backup->executions()
+            $s3Executions = $this->backup->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)
                 ->with(['s3Replicas' => fn ($query) => $liveCopies($query)->with('s3')])
                 ->where('status', 'success')
                 ->whereHas('s3Replicas', $liveCopies)
@@ -678,7 +969,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             }
         }
 
-        $this->backup->executions()
+        $this->backup->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)
             ->where('local_storage_deleted', true)
             ->where('stop_recovery_pending', false)
             ->where('s3_cleanup_pending', false)

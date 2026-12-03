@@ -2,6 +2,7 @@
 
 namespace App\Livewire\Project\Service;
 
+use App\Jobs\VolumeBackupJob;
 use App\Models\LocalFileVolume;
 use App\Models\LocalPersistentVolume;
 use App\Models\ScheduledDatabaseBackup;
@@ -102,6 +103,11 @@ class BackupExecutions extends Component
                 $streamUrl = route('download.backup', $execution->id);
             } else {
                 $execution = ScheduledVolumeBackupExecution::query()->with('scheduledVolumeBackup')->findOrFail($row->id);
+                if ($execution->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
+                    $this->dispatch('error', 'Backup archive not found.');
+
+                    return;
+                }
                 $server = $execution->scheduledVolumeBackup->server();
                 $streamUrl = route('download.volume-backup', $execution->id);
             }
@@ -110,6 +116,32 @@ class BackupExecutions extends Component
         } catch (\Throwable $e) {
             handleError($e, $this);
         }
+    }
+
+    public function retryDelivery(string $executionUuid): void
+    {
+        $this->authorize('manageBackups', $this->service);
+
+        $row = $this->executionQuery($executionUuid)->first();
+        abort_unless($row?->type === 'storage', 404);
+        $execution = ScheduledVolumeBackupExecution::query()
+            ->with(['scheduledVolumeBackup', 's3Replicas'])
+            ->findOrFail($row->id);
+        if (! $execution->canRetryDelivery()) {
+            $this->dispatch('error', 'No failed snapshot deliveries can be retried for this backup execution.');
+
+            return;
+        }
+
+        VolumeBackupJob::dispatch($execution->scheduledVolumeBackup, null, $execution->id);
+        auditLog('ui.volume_backup.delivery_retried', [
+            'team_id' => $this->service->team()?->id,
+            'resource_type' => 'service',
+            'resource_uuid' => $this->service->uuid,
+            'backup_uuid' => $execution->scheduledVolumeBackup->uuid,
+            'execution_uuid' => $execution->uuid,
+        ]);
+        $this->dispatch('success', 'Snapshot delivery retry queued.');
     }
 
     public function closeExecutionModal(): void
@@ -192,6 +224,7 @@ class BackupExecutions extends Component
         return $rows->map(function (object $row) use ($databaseExecutions, $volumeExecutions, $serviceTeamId): array {
             $isDatabase = $row->type === 'database';
             $execution = $isDatabase ? $databaseExecutions->get($row->id) : $volumeExecutions->get($row->id);
+            $incremental = ! $isDatabase && $execution->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL;
             $schedule = $isDatabase ? $execution->scheduledDatabaseBackup : $execution->scheduledVolumeBackup;
             $s3Storages = $execution->s3Replicas
                 ->map(fn ($replica) => $replica->s3?->team_id === $serviceTeamId
@@ -207,6 +240,28 @@ class BackupExecutions extends Component
                 'schedule' => $schedule->frequency,
                 's3_tooltip' => $s3Storages === '' ? null : 'S3 storage: '.$s3Storages,
                 'status' => $execution->status,
+                'status_label' => match (true) {
+                    $incremental && $execution->source_incomplete => 'Partial source',
+                    $incremental && $execution->status === 'success' && $execution->s3_uploaded === false => 'S3 warning',
+                    default => str($execution->status)->headline()->toString(),
+                },
+                'incremental' => $incremental,
+                'can_retry_delivery' => $incremental && $execution->canRetryDelivery(),
+                'snapshot_id' => $incremental ? $execution->snapshot_id : null,
+                'repository_path' => $incremental ? $execution->repository_path : null,
+                'destinations' => $incremental ? $execution->s3Replicas->map(fn ($replica): array => [
+                    'id' => $replica->id,
+                    'name' => $replica->s3?->team_id === $serviceTeamId ? $replica->s3->name : 'Unavailable',
+                    'status' => match (true) {
+                        $replica->s3_storage_deleted => 'Deleted',
+                        $replica->s3_uploaded === true => $execution->replicaPastLifecycle($replica) ? 'Availability unverified' : 'Available',
+                        $execution->source_incomplete && $replica->s3_storage_id === $execution->s3_storage_id => 'Partial',
+                        $replica->s3_uploaded === false => 'Failed',
+                        $execution->status === 'running' => 'Pending',
+                        default => 'Not uploaded',
+                    },
+                    'snapshot_id' => $replica->snapshot_id,
+                ])->all() : [],
                 'started_at' => $execution->created_at,
                 'finished_at' => $execution->finished_at ?? $execution->updated_at,
                 'size' => $execution->size,

@@ -54,6 +54,7 @@ class DeleteScheduledVolumeBackup
 
             if ($deleteS3Archives) {
                 $backup->executions()
+                    ->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)
                     ->whereHas('s3Replicas', fn ($query) => $query->where('s3_uploaded', true)->where('s3_storage_deleted', false))
                     ->get()
                     ->each(fn (ScheduledVolumeBackupExecution $execution) => $execution->deleteS3Copies());
