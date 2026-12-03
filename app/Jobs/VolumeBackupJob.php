@@ -198,7 +198,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                         $archiveCommand = $this->streamToMultipleS3Command($captureDestinations, $archiveScript, $streamPaths, $containerName, $image, $server, $deadline, '/archive-state/result');
                     } else {
                         $streamS3 = $destinations->first();
-                        $streamS3->testConnection(shouldSave: true);
+                        $streamS3->testConnection(shouldSave: true, backupPrefix: $backupDirectory);
                         $streamResolveOptions = $streamS3->minioClientResolveOptions($server, $image);
                         $this->startStreamHelper($verifySourceCommand, $source, $containerName, $image, $server, $streamS3->minioClientEnvOptions());
                         $this->setMinioClientAlias($server, $containerName, $streamS3, $streamResolveOptions);
@@ -831,7 +831,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
     private function uploadToS3(S3Storage $s3, string $backupLocation, int $size, string $backupDirectory, Server $server): void
     {
-        $s3->testConnection(shouldSave: true);
+        $s3->testConnection(shouldSave: true, backupPrefix: $backupDirectory);
         $containerName = 'volume-upload-'.$this->execution->uuid;
         if (! $s3->isS3()) {
             $transfer = new RcloneTransfer($s3, $server, $containerName);
@@ -932,7 +932,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             }
 
             try {
-                $storage->testConnection(shouldSave: true);
+                $storage->testConnection(shouldSave: true, backupPrefix: dirname($locations[$storage->id]));
                 $alias = 'destination'.$storage->id;
                 $resolve = $storage->minioClientResolveOptions($server, $image);
                 $remaining = $deadline - time() - 5;

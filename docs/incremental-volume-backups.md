@@ -11,9 +11,13 @@ Open **Backups** on the application or service and select its volume or director
 
 The schedule controls when Coolify runs. Period boundaries use the server timezone. Use `full_backup_frequency` in the API and Project Config with `every_run`, `weekly`, `monthly` or `once`. For example, `"frequency": "daily", "full_backup_frequency": "weekly"` runs once a day. `backup_mode` remains a compatibility selector when the frequency is omitted.
 
-A differential archive contains complete changed files and directory metadata for removed files. The helper keeps the application running and mounts the source read-only. Files can change during the capture, so use a separate database backup for database consistency. Coolify marks a capture reported as incomplete by tar. It can only use a complete capture as the full archive for later runs.
+GNU tar records a snapshot file (`.snar`) with the full backup. On later runs it checks file modification and status-change times and directory metadata against a copy of that snapshot. It scans the tree and reads the contents of files selected for the differential, including each changed file in full. Directory metadata records removals for restore. The helper keeps the application running and mounts the source read-only. Files can change during the capture, so use a separate database backup for database consistency. Coolify marks a capture reported as incomplete by tar. It can only use a complete capture as the full archive for later runs.
 
-Each destination needs its own full archive before receiving differentials for that base. With local copies disabled, compatible S3 destinations receive the same tar stream. The storage should grant access to Coolify's backup prefix. The size of an archive is the number of compressed bytes. Retention keeps the full archive at each location while its retained differentials still need it. A storage provider can independently expire the full object, which will also make those differentials unusable. Set the lifecycle to cover the full retention window plus the period in which differentials share that base.
+Each destination needs its own full archive before receiving differentials for that base. With local copies disabled, compatible S3 destinations receive the same tar stream. The size of an archive is the number of compressed bytes. Retention keeps the full archive at each location while its retained differentials still need it. A storage provider can independently expire the full object, which will also make those differentials unusable. Set the lifecycle to cover the full retention window plus the period in which differentials share that base.
+
+## S3 permissions
+
+Coolify checks the connection with `ListObjectsV2` under its backup prefix (`data/coolify/backups/` by default), or the volume's backup directory when a job runs. Backup history comes from Coolify's database. To create and retrieve archives, grant prefix-scoped `s3:ListBucket` and `s3:PutObject` and `s3:GetObject` on the backup objects. Downloads use the saved object key. Grant `s3:DeleteObject` on the same objects for Coolify retention or manual remote deletion.
 
 ## Restore an archive
 

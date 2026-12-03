@@ -560,7 +560,7 @@ class S3Storage extends BaseModel
      *                                  key then saves the presented key. Background tests refuse such a storage, so a
      *                                  reset or changed key is never trusted without the admin.
      */
-    public function testConnection(bool $shouldSave = false, bool $acceptNewHostKey = false)
+    public function testConnection(bool $shouldSave = false, bool $acceptNewHostKey = false, ?string $backupPrefix = null)
     {
         try {
             if ($this->isS3()) {
@@ -582,7 +582,7 @@ class S3Storage extends BaseModel
                     throw new \RuntimeException('S3 bucket name is not allowed: '.$validator->errors()->first('bucket'));
                 }
 
-                $this->listFilesWithAddressingStyleFallback();
+                $this->listFilesWithAddressingStyleFallback(ltrim($backupPrefix ?? backup_dir(), '/'));
             } else {
                 $validator = Validator::make(
                     $this->only(['endpoint', 'key', 'secret', 'private_key_id']),
@@ -609,6 +609,10 @@ class S3Storage extends BaseModel
             $this->is_usable = true;
         } catch (\Throwable $e) {
             $exception = $this->toUserFriendlyConnectionException($e);
+            // A scoped failure can be specific to the volume's permissions.
+            if ($backupPrefix !== null && $this->isS3()) {
+                throw $exception;
+            }
             $this->is_usable = false;
             if ($this->unusable_email_sent === false && is_transactional_emails_enabled()) {
                 try {
@@ -878,9 +882,8 @@ class S3Storage extends BaseModel
      * Tests ListObjectsV2 under the backup prefix. When the provider rejects path-style URLs, it tests again
      * with virtual-hosted-style URLs and keeps that style when it works.
      */
-    private function listFilesWithAddressingStyleFallback(): void
+    private function listFilesWithAddressingStyleFallback(string $prefix): void
     {
-        $prefix = ltrim(backup_dir(), '/');
         try {
             $this->filesystem()->files($prefix);
         } catch (\Throwable $exception) {

@@ -162,6 +162,31 @@ test('S3Storage detects the URL style from the endpoint host', function (?string
     'empty' => [null, true],
 ]);
 
+test('a volume upload validates only its archive prefix', function () {
+    $prefix = 'data/coolify/backups/volumes/team-1/target';
+    $disk = Mockery::mock(FilesystemAdapter::class);
+    $disk->expects('files')->once()->with($prefix)->andReturn([]);
+    Storage::expects('build')->once()->andReturn($disk);
+    $storage = (new S3Storage)->setRawAttributes(['region' => 'us-east-1', 'bucket' => 'backups', 'endpoint' => 'https://s3.amazonaws.com']);
+
+    $storage->testConnection(backupPrefix: '/'.$prefix);
+
+    expect($storage->is_usable)->toBeTrue();
+});
+
+test('a volume prefix failure keeps the shared storage available to other backups', function () {
+    $prefix = 'data/coolify/backups/volumes/team-1/target';
+    $disk = Mockery::mock(FilesystemAdapter::class);
+    $disk->expects('files')->once()->with($prefix)->andThrow(new RuntimeException('AccessDenied'));
+    Storage::expects('build')->once()->andReturn($disk);
+    $storage = (new S3Storage)->setRawAttributes([
+        'region' => 'us-east-1', 'bucket' => 'backups', 'endpoint' => 'https://s3.amazonaws.com', 'is_usable' => true,
+    ]);
+
+    expect(fn () => $storage->testConnection(backupPrefix: '/'.$prefix))->toThrow(RuntimeException::class, 'AccessDenied');
+    expect($storage->is_usable)->toBeTrue();
+});
+
 test('S3Storage connection validation switches to virtual-hosted-style URLs when the provider rejects path-style URLs', function () {
     $pathStyleDisk = Mockery::mock(FilesystemAdapter::class);
     $pathStyleDisk->expects('files')->once()->andThrow(new RuntimeException(
