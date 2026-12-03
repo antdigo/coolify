@@ -387,6 +387,57 @@ it('uses a readable copy when listing succeeds at an unreadable source', functio
     expect($missing->fresh()->s3_uploaded)->toBeTrue();
 });
 
+it('retains a pending archive delivery until the late object can be confirmed', function (bool $hasReceipt) {
+    [$backup, $source, $target] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $source->update(['endpoint' => 'https://8.8.8.8']);
+    $target->update(['endpoint' => 'https://8.8.8.8']);
+    $entry = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/base.tar.gz', 'archive_period' => 'weekly-test',
+        'archive_streamed' => true, 'local_storage_deleted' => true, 'size' => 128, 's3_uploaded' => false,
+    ]);
+    $from = 'data/coolify/backups/base-source.tar.gz';
+    $to = 'data/coolify/backups/base-target.tar.gz';
+    $entry->s3Replicas()->create(['s3_storage_id' => $source->id, 'object_path' => '/'.$from, 's3_uploaded' => true]);
+    $missing = $entry->s3Replicas()->create([
+        's3_storage_id' => $target->id, 'object_path' => '/'.$to, 's3_uploaded' => false, 's3_storage_deleted' => true,
+    ]);
+    $disk = fakeMultiDestinationS3Disks();
+    $client = fakeMultiDestinationS3Client();
+    $disk->shouldReceive('getClient')->andReturn($client);
+    $client->shouldReceive('listObjectsV2')->times(4)
+        ->with(['Bucket' => $target->bucket, 'Prefix' => $to, 'MaxKeys' => 1])
+        ->andReturn(new Result, new Result, new Result, new Result(['Contents' => [['Key' => $to, 'Size' => 128]]]));
+    $client->shouldReceive('listObjectsV2')->times(1)
+        ->with(['Bucket' => $source->bucket, 'Prefix' => $from, 'MaxKeys' => 1])
+        ->andReturn(new Result(['Contents' => [['Key' => $from, 'Size' => 128]]]));
+    $receipt = $hasReceipt ? "size=128\ncaptured_at=100\nchecked_at=105" : 'checked_at='.time();
+    $targetCommitted = false;
+    fakeRemoteProcesses([
+        '*relay_archive*' => function () use (&$targetCommitted) {
+            $targetCommitted = true;
+
+            return Process::result(errorOutput: 'SSH connection lost after remote server committed', exitCode: 255);
+        },
+        '*cat */result*' => $receipt,
+        '*' => '',
+    ]);
+    (new VolumeBackupJob($backup, retryExecutionId: $entry->id))->handle();
+    expect($targetCommitted)->toBeTrue();
+    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'relay_archive'));
+    expect($entry->refresh()->hasPendingRecovery())->toBeTrue();
+    expect(fn () => (new DeleteScheduledVolumeBackup)->handle($backup->fresh(), deleteLocalArchives: true, deleteS3Archives: true))
+        ->toThrow(RuntimeException::class, 'recovery operations');
+
+    fakeRemoteProcesses(['*cat */result*' => $receipt, '*' => '']);
+    VolumeBackupRecoveryJob::recoverWithBounds($entry);
+
+    expect($entry->refresh()->hasPendingRecovery())->toBeFalse()
+        ->and($missing->refresh()->s3_uploaded)->toBeTrue();
+    (new DeleteScheduledVolumeBackup)->handle($backup->fresh(), deleteLocalArchives: true, deleteS3Archives: true);
+    expect($backup->fresh())->toBeNull();
+    $disk->shouldHaveReceived('delete')->withArgs(fn ($paths) => in_array('/'.$to, $paths))->once();
+})->with(['recorded receipt' => [true], 'missing receipt' => [false]]);
+
 it('keeps the only streamed archive if the worker stops after recording its size', function () {
     [$backup, $storage] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     $storage->update(['endpoint' => 'https://8.8.8.8']);

@@ -457,10 +457,13 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         if ($execution->archive_period !== null && self::archiveSourceIncomplete($execution, $server)) {
             $execution->update(['source_incomplete' => true]);
         }
-        $size = $results['size'] ?? 0;
+        $size = $results['size'] ?? ($execution->status === 'success' ? $execution->size : 0);
         $deferred = false;
-        $canStillCommit = ! isset($results['done']) && isset($results['captured_at'], $results['checked_at'])
-            && $results['checked_at'] - $results['captured_at'] < self::STREAM_COMMIT_GRACE_SECONDS;
+        $retryStartedAt = $execution->status === 'success' ? $execution->updated_at?->timestamp : null;
+        $commitAge = isset($results['captured_at'], $results['checked_at'])
+            ? $results['checked_at'] - $results['captured_at']
+            : ($retryStartedAt !== null ? time() - $retryStartedAt : null);
+        $canStillCommit = ! isset($results['done']) && $commitAge !== null && $commitAge < self::STREAM_COMMIT_GRACE_SECONDS;
         $failure = null;
 
         foreach ($replicas as $replica) {

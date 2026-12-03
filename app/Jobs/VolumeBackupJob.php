@@ -469,18 +469,39 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                     throw new \RuntimeException('The destination needs the full archive before receiving this differential.');
                 }
 
-                if (! $this->archiveAlreadyStored($target, $path)) {
+                $transferring = ! $this->archiveAlreadyStored($target, $path);
+                if ($transferring) {
+                    VolumeBackupRecoveryJob::clearStreamState($entry, $server, throwError: true);
+                    DB::transaction(function () use ($entry, $replica, $path): void {
+                        $replica->update(['object_path' => $path, 's3_storage_deleted' => false]);
+                        $entry->update(['s3_cleanup_pending' => true]);
+                    });
                     $this->streamSavedArchive($server, $team, $replica, $path, $deadline);
                 }
 
                 DB::transaction(function () use ($entry, $replica, $path): void {
                     $replica->update(['object_path' => $path, 's3_uploaded' => true, 's3_storage_deleted' => false, 'message' => null]);
                     $entry->refreshS3Summary();
+                    $entry->update(['s3_cleanup_pending' => false]);
                 });
+                if ($transferring) {
+                    VolumeBackupRecoveryJob::clearStreamState($entry, $server);
+                }
             } catch (Throwable $exception) {
                 $error = $this->redact($exception->getMessage());
-                $replica->refresh()->update(['message' => $error]);
+                $entry->refresh();
+                if ($entry->s3_cleanup_pending) {
+                    $error .= $this->redact($this->recoverIncompleteBackup($entry));
+                }
+                if ($replica->refresh()->s3_uploaded === true) {
+                    continue;
+                }
+
+                $replica->update(['message' => $error]);
                 $errors[] = $target->name.': '.$error;
+                if ($entry->s3_cleanup_pending) {
+                    break;
+                }
             }
         }
 
@@ -537,14 +558,15 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         $name = 'volume-backup-'.$this->execution->uuid;
         $image = coolifyHelperImage().':'.getHelperVersion();
         try {
-            $this->startStreamHelper('', null, $name, $image, $server, expiresIn: $remaining + 15, startupTimeout: min(15, $remaining));
+            $this->startStreamHelper('', null, $name, $image, $server, expiresIn: $remaining + 15,
+                stateDirectory: VolumeBackupRecoveryJob::streamStateDirectory($this->execution), startupTimeout: min(15, $remaining));
             $resolve = $source->s3->minioClientResolveOptions($server, $image);
             $env = $source->s3->minioClientEnvOptions();
             $this->setMinioClientAlias($server, $name, $source->s3, $resolve, 'archive-source', $env, min(15, max(1, $deadline - time() - 5)));
             $object = escapeshellarg('archive-source/'.$source->s3->bucket.$source->object_path);
             $capture = 'MC_REGION='.escapeshellarg($source->s3->region ?: 'us-east-1').' mc cat'.$resolve.($source->s3->skip_tls_verification ? ' --insecure ' : ' ').$object;
             $command = $this->streamToMultipleS3Command(collect([$target->s3]), $capture,
-                [$target->s3_storage_id => $path], $name, $image, $server, $deadline, expectedSize: $this->execution->size);
+                [$target->s3_storage_id => $path], $name, $image, $server, $deadline, '/archive-state/result', expectedSize: $this->execution->size);
             $remaining = $deadline - time() - 5;
             if ($remaining < 1) {
                 throw new \RuntimeException('The volume backup reached its time limit.', 124);
@@ -754,6 +776,9 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         if ($this->retryExecutionId !== null) {
             $archive = $this->backup->executions()->whereKey($this->retryExecutionId)->where('archive_streamed', true)->first();
             if ($archive?->hasLiveS3Copies()) {
+                if ($archive->s3_cleanup_pending) {
+                    VolumeBackupRecoveryJob::dispatch($archive);
+                }
                 $archive->refreshS3Summary();
                 $warning = $archive->s3_uploaded === true ? null : $this->redact('Archive delivery was interrupted. '.$failureMessage);
                 $archive->update(['message' => $warning]);
