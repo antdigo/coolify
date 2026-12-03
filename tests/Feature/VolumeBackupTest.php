@@ -746,6 +746,36 @@ it('deletes an individual volume backup archive and execution', function () {
         && str_contains(remoteProcessScript($process), 'archive.tar.gz'));
 });
 
+it('keeps the differential reference when its remote copy is retained', function () {
+    InstanceSettings::unguarded(fn () => InstanceSettings::create(['id' => 0]));
+    Process::fake();
+    $team = Team::factory()->create();
+    signInForVolumeBackups($this, $team);
+    [$application, $volume] = createVolumeBackupApplication($team);
+    $storage = S3Storage::create([
+        'team_id' => $team->id, 'name' => 'Remote archive', 'region' => 'us-east-1',
+        'endpoint' => 'https://s3.example.com', 'bucket' => 'backups', 'key' => 'key', 'secret' => 'secret', 'is_usable' => true,
+    ]);
+    $backup = $volume->scheduledBackups()->create(['team_id' => $team->id, 'frequency' => 'daily']);
+    $base = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/base.tar.gz', 'archive_period' => 'weekly-test',
+    ]);
+    $delta = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/delta.tar.gz',
+        'archive_period' => 'weekly-test', 'archive_base_id' => $base->id,
+    ]);
+    $delta->s3Replicas()->create(['s3_storage_id' => $storage->id, 's3_uploaded' => true]);
+
+    Livewire::test(VolumeBackups::class, ['storage' => $volume, 'resource' => $application])
+        ->call('deleteBackup', $delta->id, 'password')
+        ->assertDispatched('success');
+
+    $this->assertModelExists($delta);
+    expect($delta->refresh()->local_storage_deleted)->toBeTrue()
+        ->and($delta->hasLiveS3Copies())->toBeTrue()
+        ->and($delta->archive_base_id)->toBe($base->id);
+});
+
 it('deletes an individual S3 archive from the storage recorded on its execution', function () {
     $team = Team::factory()->create();
     signInForVolumeBackups($this, $team);

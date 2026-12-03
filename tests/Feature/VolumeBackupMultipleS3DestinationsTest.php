@@ -13,6 +13,7 @@ use App\Models\PrivateKey;
 use App\Models\Project;
 use App\Models\S3Storage;
 use App\Models\ScheduledDatabaseBackup;
+use App\Models\ScheduledJobDelivery;
 use App\Models\ScheduledVolumeBackup;
 use App\Models\ScheduledVolumeBackupExecution;
 use App\Models\Server;
@@ -22,6 +23,7 @@ use App\Notifications\Channels\DiscordChannel;
 use App\Notifications\Dto\DiscordMessage;
 use App\Notifications\VolumeBackup\BackupSuccess;
 use App\Services\HorizonNodeDrainer;
+use App\Services\ScheduledJobDeliveryService;
 use Aws\Result;
 use Aws\S3\S3Client;
 use Illuminate\Filesystem\AwsS3V3Adapter;
@@ -236,6 +238,28 @@ it('recovers a streamed object committed before the worker saved its database re
         ->and($execution->filename)->toBe('/data/coolify/backups/recover.tar.gz')
         ->and($execution->size)->toBe(128)
         ->and($execution->s3_cleanup_pending)->toBeFalse();
+});
+
+it('completes the scheduled occurrence if the archive was saved before the worker stopped', function () {
+    [$backup, $storage] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $occurrence = ScheduledJobDelivery::create([
+        'schedule_key' => "scheduled-volume-backup:{$backup->id}", 'scheduled_for' => now(),
+        'job_type' => 'volume-backup', 'resource_id' => $backup->id, 'status' => 'enqueued',
+    ]);
+    app(ScheduledJobDeliveryService::class)->claim($occurrence->uuid, $occurrence->uuid);
+    $job = new VolumeBackupJob($backup, $occurrence->uuid);
+    $execution = $backup->executions()->create([
+        'uuid' => $job->archiveExecutionUuid, 'filename' => '/data/coolify/backups/kept.tar.gz',
+        'local_storage_deleted' => true, 'status' => 'success',
+    ]);
+    $execution->s3Replicas()->create(['s3_storage_id' => $storage->id, 's3_uploaded' => true]);
+    Notification::fake();
+
+    $job->failed(new RuntimeException('Worker stopped during retention.'));
+
+    $this->assertModelMissing($occurrence);
+    expect($execution->refresh()->status)->toBe('success');
+    Notification::assertNothingSent();
 });
 
 it('rechecks a multipart commit that is still becoming visible after the worker stops', function () {
@@ -760,6 +784,28 @@ it('can retire an old full archive and its last differential in the same size pa
     expect($old->refresh()->local_storage_deleted)->toBeTrue()
         ->and($delta->refresh()->local_storage_deleted)->toBeTrue()
         ->and($latest->refresh()->local_storage_deleted)->toBeFalse();
+});
+
+it('leaves the full archive in place when deleting its expired differential fails', function () {
+    [$backup, , , $server] = createMultiDestinationVolumeBackup([
+        'save_s3' => false, 'retention_amount_locally' => 1, 'retention_days_locally' => 0,
+    ]);
+    $archive = fn (string $name, array $settings = []) => $backup->executions()->create([
+        ...$settings, 'status' => 'success', 'filename' => '/data/coolify/backups/'.$name.'.tar.gz',
+        'size' => 1024, 'local_storage_deleted' => false, 'archive_period' => 'weekly-test',
+    ]);
+    $old = $archive('old-base');
+    $archive('old-delta', ['archive_base_id' => $old->id]);
+    $archive('new-base');
+    fakeRemoteProcesses([
+        '*old-delta.tar.gz*' => Process::result(errorOutput: 'Read-only file system', exitCode: 1),
+        '*' => '',
+    ]);
+
+    expect(fn () => app(PruneVolumeBackups::class)->handle($backup, $server, 'volume-backup-test', time() + 30, includeSnapshots: false))
+        ->toThrow(RuntimeException::class, 'Read-only file system');
+    Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), 'old-base.tar.gz'));
+    expect($old->refresh()->local_storage_deleted)->toBeFalse();
 });
 
 it('retains the full archive on a destination while its differential receipt is pending', function (array $retention) {

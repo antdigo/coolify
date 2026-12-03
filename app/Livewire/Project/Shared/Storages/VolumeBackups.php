@@ -451,7 +451,8 @@ class VolumeBackups extends Component
                 return false;
             }
 
-            if ($execution->archive_period !== null && $execution->archive_base_id === null
+            $keepRemoteArchive = $execution->archive_period !== null && ! $this->delete_backup_s3 && $execution->hasLiveS3Copies();
+            if (! $keepRemoteArchive && $execution->archive_period !== null && $execution->archive_base_id === null
                 && ! $this->backup->executions()->whereKey($execution->id)->withoutRetainedDifferentials()->exists()) {
                 throw new \RuntimeException('Remove the dependent differential archives before deleting their full archive.');
             }
@@ -459,9 +460,11 @@ class VolumeBackups extends Component
             app(PruneVolumeBackups::class)->handle($this->backup, $this->backup->server(), 'volume-backup-'.$execution->uuid,
                 time() + $this->backup->timeout, deleteLocal: true, deleteRemote: $this->delete_backup_s3, executionId: $execution->id);
 
-            $execution->delete();
+            if (! $keepRemoteArchive) {
+                $execution->delete();
+            }
             $this->delete_backup_s3 = false;
-            $this->dispatch('success', 'Backup deleted.');
+            $this->dispatch('success', $keepRemoteArchive ? 'Remote backup copies remain available.' : 'Backup deleted.');
 
             return true;
         } catch (Throwable $exception) {

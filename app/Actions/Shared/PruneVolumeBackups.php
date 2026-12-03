@@ -135,7 +135,10 @@ class PruneVolumeBackups
                 foreach ($batches as $pass => $batch) {
                     $archives = $batch->where('execution.backup_mode', ScheduledVolumeBackup::MODE_FULL);
                     if ($archives->isNotEmpty()) {
-                        $this->deleteArchives($server, $replica, $archives, $explicit);
+                        // A failed differential deletion must leave its full archive in place.
+                        foreach ($archives->groupBy(fn (array $copy): int => (int) ($copy['execution']->archive_base_id === null))->sortKeys() as $sameType) {
+                            $this->deleteArchives($server, $replica, $sameType, $explicit);
+                        }
                         $removedArchiveBases = $removedArchiveBases->merge($archives->pluck('execution')
                             ->filter(fn (ScheduledVolumeBackupExecution $execution): bool => $execution->archive_period !== null && $execution->archive_base_id === null)
                             ->pluck('id'));
@@ -198,7 +201,6 @@ class PruneVolumeBackups
 
     private function deleteArchives(?Server $server, ?VolumeBackupS3Replica $replica, Collection $copies, bool $explicit): void
     {
-        $copies = $copies->sortByDesc(fn (array $copy): bool => $copy['execution']->archive_base_id !== null);
         $executions = $copies->pluck('execution');
         $filenames = $copies->map(fn (array $copy) => $copy['replica']?->object_path ?? $copy['execution']->filename)->filter()->values()->all();
         if (! $replica) {

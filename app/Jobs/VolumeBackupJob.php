@@ -625,6 +625,17 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         $claimToken = $this->job?->uuid() ?? $this->occurrenceUuid;
         $failureMessage = $exception?->getMessage() ?? 'Volume backup timed out or was terminated.';
         $recoveredArchive = false;
+        $receiptUuid = $this->incrementalExecutionUuid ?? $this->archiveExecutionUuid;
+
+        // Retention runs after the archive is committed and can outlast the worker.
+        if ($receiptUuid !== null && $this->backup->executions()->where('uuid', $receiptUuid)
+            ->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)->where('status', 'success')->exists()) {
+            if ($this->occurrenceUuid) {
+                app(ScheduledJobDeliveryService::class)->complete($this->occurrenceUuid, $claimToken);
+            }
+
+            return;
+        }
 
         // The catch in handle() already recovered the stopped containers of a run that the drain stopped.
         if (HorizonNodeDrainer::wasMoved(HorizonNodeDrainer::VOLUME_BACKUP, $this->backup->id)) {
@@ -635,7 +646,6 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             return;
         }
 
-        $receiptUuid = $this->incrementalExecutionUuid ?? $this->archiveExecutionUuid;
         $execution = $this->execution ?? $this->backup->executions()
             ->where('status', 'running')
             ->when($receiptUuid !== null, fn ($query) => $query->where('uuid', $receiptUuid))
