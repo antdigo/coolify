@@ -166,7 +166,14 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             }
         }
 
-        if ($failure === null && $execution->archive_streamed && $execution->status === 'success' && ! $execution->hasPendingRecovery()) {
+        return $failure;
+    }
+
+    /** @param  array<string, mixed>  $attributes */
+    private static function finishRecoveryStep(ScheduledVolumeBackupExecution $execution, array $attributes): void
+    {
+        $execution->fill($attributes);
+        if (! $execution->hasPendingRecovery() && $execution->usesArchiveStreamReceipt() && $execution->hasLiveS3Copies()) {
             $warnings = [];
             if ($execution->s3_uploaded !== true) {
                 $warnings[] = 'Some destinations still have no copy of this archive.';
@@ -177,10 +184,11 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             if (str_contains($execution->message ?? '', self::SKIPPED_CONTAINERS_WARNING)) {
                 $warnings[] = self::SKIPPED_CONTAINERS_WARNING;
             }
-            $execution->update(['message' => $warnings === [] ? null : implode(' ', $warnings)]);
+            $execution->status = 'success';
+            $execution->message = $warnings === [] ? null : implode(' ', $warnings);
         }
 
-        return $failure;
+        $execution->save();
     }
 
     private static function stagedRemovalPending(ScheduledVolumeBackupExecution $execution): bool
@@ -227,7 +235,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
     private static function finishScheduledArchive(ScheduledVolumeBackupExecution $execution): void
     {
         $complete = $execution->status === 'success';
-        if (! $execution->archive_streamed || (! $complete && $execution->hasPendingRecovery())) {
+        if ($execution->stop_recovery_pending || ! $execution->usesArchiveStreamReceipt() || (! $complete && $execution->s3_cleanup_pending)) {
             return;
         }
 
@@ -375,7 +383,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             .'; else rm -f '.escapeshellarg($stateFile).' '.escapeshellarg($remainingFile).'; fi; exit $status';
 
         instant_remote_process(['sh -c '.escapeshellarg($script)], $server, disableMultiplexing: true);
-        $execution->update([
+        self::finishRecoveryStep($execution, [
             'stop_container_ids' => null,
             'stop_recovery_pending' => false,
         ]);
@@ -535,7 +543,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             return;
         }
 
-        $execution->update(['s3_cleanup_pending' => false]);
+        self::finishRecoveryStep($execution, ['s3_cleanup_pending' => false]);
         self::clearStreamState($execution, $server);
     }
 
@@ -581,7 +589,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
     {
         Log::channel('scheduled-errors')->warning($reason, ['execution_id' => $execution->id]);
 
-        $execution->update([
+        self::finishRecoveryStep($execution, [
             ...$attributes,
             'message' => trim(($execution->message ?? '').' '.$reason),
         ]);

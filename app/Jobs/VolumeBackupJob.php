@@ -378,6 +378,11 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             $recoveryError = $this->recoverIncompleteBackup($this->execution);
             if ($streamToS3 && $this->execution->hasLiveS3Copies()) {
                 $warning = $this->redact('Archive delivery was interrupted. Confirmed copies remain available. '.$exception->getMessage().$recoveryError);
+                if ($streamToMultiple && $this->execution->stop_recovery_pending) {
+                    $this->execution->update(['message' => $warning]);
+
+                    return;
+                }
                 $this->execution->update(['status' => 'success', 'message' => $warning]);
                 $failed = false;
                 $team->notify(new BackupSuccess($this->backup, $warning, $this->execution->s3_uploaded !== true));
@@ -794,7 +799,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
         // Retention runs after the archive is committed and can outlast the worker.
         $completed = $receiptUuid === null ? null : $this->backup->executions()->where('uuid', $receiptUuid)
-            ->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)->where('status', 'success')->first();
+            ->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)->where('status', 'success')->where('stop_recovery_pending', false)->first();
         if ($completed) {
             if ($completed->finished_at === null) {
                 $completed->update(['finished_at' => now()]);
@@ -816,7 +821,8 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         }
 
         $execution = $this->execution ?? $this->backup->executions()
-            ->where('status', 'running')
+            ->where(fn ($query) => $query->where('status', 'running')
+                ->when($receiptUuid !== null, fn ($query) => $query->orWhere('stop_recovery_pending', true)))
             ->when($receiptUuid !== null, fn ($query) => $query->where('uuid', $receiptUuid))
             ->when($this->retryExecutionId !== null, fn ($query) => $query->whereKey($this->retryExecutionId))
             // Legacy archive jobs have no receipt UUID. Recover an archive only while the schedule still runs archives.
@@ -865,7 +871,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
         // A streamed commit can become visible after this worker stops.
         if (! $successfulArchive && $this->occurrenceUuid !== null && $this->occurrenceUuid === $receiptUuid
-            && $execution?->archive_streamed && $execution->s3_cleanup_pending) {
+            && $execution?->usesArchiveStreamReceipt() && $execution->hasPendingRecovery()) {
             return;
         }
 

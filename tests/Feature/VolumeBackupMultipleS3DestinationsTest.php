@@ -699,11 +699,16 @@ it('shows the source warning after all late copies arrive', function () {
     ])->assertSee('Partial source')->assertSee('The source changed')->assertDontSee('Storage upload failed');
 });
 
-it('clears the worker error after S3 delivery and a later container restart', function () {
+it('clears the worker error after S3 delivery and a later container restart', function (bool $immediateS3) {
     [$backup, $source, $target] = createMultiDestinationVolumeBackup([
         'disable_local_backup' => true, 'stop_during_backup' => true,
     ]);
-    $job = new VolumeBackupJob($backup);
+    $occurrence = ScheduledJobDelivery::create([
+        'schedule_key' => "scheduled-volume-backup:{$backup->id}", 'scheduled_for' => now(),
+        'job_type' => 'volume-backup', 'resource_id' => $backup->id, 'status' => 'enqueued',
+    ]);
+    app(ScheduledJobDeliveryService::class)->claim($occurrence->uuid, $occurrence->uuid);
+    $job = new VolumeBackupJob($backup, $occurrence->uuid);
     $entry = $backup->executions()->create([
         'uuid' => $job->archiveExecutionUuid, 'filename' => '/data/coolify/backups/full.tar.gz',
         'archive_streamed' => true, 'local_storage_deleted' => true, 'status' => 'running',
@@ -716,17 +721,19 @@ it('clears the worker error after S3 delivery and a later container restart', fu
     $disk = fakeMultiDestinationS3Disks();
     $client = fakeMultiDestinationS3Client();
     $disk->shouldReceive('getClient')->andReturn($client);
-    $client->shouldReceive('listObjectsV2')->once()
+    $client->shouldReceive('listObjectsV2')->times($immediateS3 ? 0 : 1)
         ->with(['Bucket' => $target->bucket, 'Prefix' => $to, 'MaxKeys' => 1])
         ->andReturn(new Result);
     Bus::fake([VolumeBackupRecoveryJob::class]);
+    $targetReceipt = $immediateS3 ? "{$target->id}=128\n" : '';
     fakeRemoteProcesses([
         '*docker start*' => Process::result(errorOutput: 'SSH connection failed while restarting a container', exitCode: 255),
-        '*cat */result*' => "size=128\n{$source->id}=128\ncaptured_at=100\nchecked_at=105",
+        '*cat */result*' => "size=128\n{$source->id}=128\n{$targetReceipt}captured_at=100\nchecked_at=105",
         '*' => '',
     ]);
     $job->failed(new RuntimeException('Worker stopped before the object was visible.'));
-    expect($entry->fresh()->s3_cleanup_pending)->toBeTrue()
+    expect($occurrence->refresh()->status)->toBe('claimed')
+        ->and($entry->fresh()->s3_cleanup_pending)->toBe(! $immediateS3)
         ->and($entry->fresh()->stop_recovery_pending)->toBeTrue();
 
     fakeRemoteProcesses([
@@ -745,6 +752,7 @@ it('clears the worker error after S3 delivery and a later container restart', fu
     expect($entry->fresh()->status)->toBe('success')
         ->and($entry->fresh()->s3_uploaded)->toBeTrue()
         ->and($entry->fresh()->hasPendingRecovery())->toBeFalse();
+    $this->assertModelMissing($occurrence);
     $user = User::factory()->create();
     $user->teams()->attach($backup->team, ['role' => 'owner']);
     $this->actingAs($user);
@@ -752,6 +760,55 @@ it('clears the worker error after S3 delivery and a later container restart', fu
     Livewire::test(VolumeBackups::class, [
         'storage' => $backup->backupable, 'resource' => $backup->targetResource(), 'section' => 'executions',
     ])->assertSee('Success')->assertDontSee('Worker stopped before the object was visible.');
+})->with(['first check confirms S3' => [true], 'later check confirms S3' => [false]]);
+
+it('review crash probe reconciles history even when the worker is interrupted as the last recovery flag clears', function () {
+    [$backup, $source, $target] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $stale = 'Storage upload failed: awaiting confirmation.';
+    $entry = $backup->executions()->create([
+        'uuid' => new_public_id(), 'filename' => '/archive.tar.gz', 'archive_streamed' => true, 'size' => 128,
+        'status' => 'success', 'local_storage_deleted' => true, 's3_cleanup_pending' => true, 'message' => $stale,
+    ]);
+    $entry->s3Replicas()->create(['s3_storage_id' => $source->id, 'object_path' => '/source.tar.gz', 's3_uploaded' => true]);
+    $missing = $entry->s3Replicas()->create(['s3_storage_id' => $target->id, 'object_path' => '/target.tar.gz']);
+    fakeRemoteProcesses(['*cat */result*' => "size=128\n{$target->id}=128\ncaptured_at=100\nchecked_at=105", '*' => '']);
+    $interrupted = false;
+    Event::listen('eloquent.updated: '.ScheduledVolumeBackupExecution::class, function ($receipt) use (&$interrupted) {
+        if (! $interrupted && $receipt->wasChanged('s3_cleanup_pending') && ! $receipt->s3_cleanup_pending) {
+            $interrupted = true;
+            throw new RuntimeException('worker interrupted after updating recovery flags');
+        }
+    });
+    VolumeBackupRecoveryJob::recoverWithBounds($entry);
+    expect($interrupted)->toBeTrue();
+    expect($missing->fresh()->s3_uploaded)->toBeTrue()->and($entry->fresh()->s3_uploaded)->toBeTrue();
+    VolumeBackupRecoveryJob::recoverWithBounds($entry);
+    expect($entry->fresh()->hasPendingRecovery())->toBeFalse();
+    $user = User::factory()->create();
+    $user->teams()->attach($backup->team, ['role' => 'owner']);
+    $this->actingAs($user);
+    session(['currentTeam' => $backup->team]);
+    Livewire::test(VolumeBackups::class, [
+        'storage' => $backup->backupable, 'resource' => $backup->targetResource(), 'section' => 'executions',
+    ])->assertSee('Success')->assertDontSee($stale);
+});
+
+it('clears stale status when confirming an older streamed archive with saved object paths', function () {
+    [$backup, $source, $target] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $stale = 'Storage archive delivery interrupted.';
+    $entry = $backup->executions()->create([
+        'filename' => '/archive.tar.gz', 'archive_streamed' => null, 'size' => 128,
+        'status' => 'success', 'local_storage_deleted' => true, 's3_cleanup_pending' => true, 'message' => $stale,
+    ]);
+    $entry->s3Replicas()->create(['s3_storage_id' => $source->id, 'object_path' => '/source.tar.gz', 's3_uploaded' => true]);
+    $missing = $entry->s3Replicas()->create(['s3_storage_id' => $target->id, 'object_path' => '/target.tar.gz']);
+    expect($entry->usesArchiveStreamReceipt())->toBeTrue();
+    fakeRemoteProcesses(['*cat */result*' => "size=128\n{$target->id}=128\ncaptured_at=100\nchecked_at=105", '*' => '']);
+    VolumeBackupRecoveryJob::recoverWithBounds($entry);
+    expect($missing->fresh()->s3_uploaded)->toBeTrue()
+        ->and($entry->fresh()->s3_uploaded)->toBeTrue()
+        ->and($entry->fresh()->hasPendingRecovery())->toBeFalse()
+        ->and($entry->fresh()->message)->toBeNull();
 });
 
 it('sends a checksum even when a streaming key cannot read the bucket lock configuration', function () {
