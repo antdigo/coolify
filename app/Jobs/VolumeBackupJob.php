@@ -474,7 +474,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                     VolumeBackupRecoveryJob::clearStreamState($entry, $server, throwError: true);
                     DB::transaction(function () use ($entry, $replica, $path): void {
                         $replica->update(['object_path' => $path, 's3_storage_deleted' => false]);
-                        $entry->update(['s3_cleanup_pending' => true]);
+                        $entry->update(['s3_cleanup_pending' => true, 'recovery_last_attempt_at' => null]);
                     });
                     $this->streamSavedArchive($server, $team, $replica, $path, $deadline);
                 }
@@ -1162,7 +1162,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             } catch (Throwable $exception) {
                 $this->execution->s3Replicas()->where('s3_storage_id', $storage->id)->update([
                     's3_uploaded' => false,
-                    's3_storage_deleted' => true,
+                    's3_storage_deleted' => $expectedSize === null,
                     'message' => $this->redact($exception->getMessage()),
                 ]);
             }

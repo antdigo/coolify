@@ -199,7 +199,8 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
     private static function recordSuccess(ScheduledVolumeBackupExecution $execution): void
     {
         $execution->update([
-            'recovery_last_attempt_at' => null,
+            'recovery_last_attempt_at' => $execution->archive_streamed && $execution->s3_cleanup_pending
+                ? $execution->recovery_last_attempt_at : null,
             'recovery_error' => null,
             'recovery_needs_attention' => false,
         ]);
@@ -457,13 +458,21 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         if ($execution->archive_period !== null && self::archiveSourceIncomplete($execution, $server)) {
             $execution->update(['source_incomplete' => true]);
         }
-        $size = $results['size'] ?? ($execution->status === 'success' ? $execution->size : 0);
+        $previouslyCaptured = $execution->status === 'success';
+        $size = $results['size'] ?? ($previouslyCaptured ? $execution->size : 0);
         $deferred = false;
-        $retryStartedAt = $execution->status === 'success' ? $execution->updated_at?->timestamp : null;
-        $commitAge = isset($results['captured_at'], $results['checked_at'])
-            ? $results['checked_at'] - $results['captured_at']
-            : ($retryStartedAt !== null ? time() - $retryStartedAt : null);
-        $canStillCommit = ! isset($results['done']) && $commitAge !== null && $commitAge < self::STREAM_COMMIT_GRACE_SECONDS;
+        $commitAge = null;
+        if (isset($results['captured_at'], $results['checked_at'])) {
+            $commitAge = $results['checked_at'] - $results['captured_at'];
+        } elseif ($previouslyCaptured && $replicas->isNotEmpty()) {
+            // Without a helper receipt, allow time after the first check, including for a long copy.
+            if ($execution->recovery_last_attempt_at === null || $execution->recovery_error !== null) {
+                $execution->update(['recovery_last_attempt_at' => now(), 'recovery_error' => null]);
+            }
+            $commitAge = now()->timestamp - $execution->recovery_last_attempt_at->timestamp;
+        }
+        // A stopped uploader can lose the response to a commit that S3 is still making visible.
+        $canStillCommit = $commitAge !== null && $commitAge < self::STREAM_COMMIT_GRACE_SECONDS;
         $failure = null;
 
         foreach ($replicas as $replica) {
@@ -507,6 +516,9 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             return;
         }
 
+        if ($previouslyCaptured && $execution->s3_uploaded === true && ! $execution->source_incomplete && ! $execution->stop_recovery_pending) {
+            $execution->message = null;
+        }
         $execution->update(['s3_cleanup_pending' => false]);
         self::clearStreamState($execution, $server);
     }
