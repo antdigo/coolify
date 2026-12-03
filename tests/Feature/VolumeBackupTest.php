@@ -529,8 +529,8 @@ it('offers backup configuration and status on application directory mounts', fun
     $directory = createApplicationBackupDirectory($application);
 
     $component = Livewire::test(FileStorage::class, ['fileStorage' => $directory])
-        ->assertSee('Configure Backup')
-        ->assertDontSee('Backup enabled');
+        ->assertSee('Configure backup')
+        ->assertDontSee('>Backup</a>', false);
 
     $backup = $directory->scheduledBackups()->create([
         'team_id' => $team->id,
@@ -547,7 +547,7 @@ it('offers backup configuration and status on application directory mounts', fun
 
     $component
         ->dispatch('refreshVolumeBackups')
-        ->assertSee('Backup enabled')
+        ->assertSee('>Backup</a>', false)
         ->assertSee('href="'.$backupUrl.'"', false);
 });
 
@@ -590,7 +590,7 @@ it('links the backup enabled badge to service database backups for database dire
     ]);
 
     Livewire::test(FileStorage::class, ['fileStorage' => $directory])
-        ->assertSee('Backup enabled')
+        ->assertSee('>Backup</a>', false)
         ->assertSee('href="'.$backupUrl.'"', false);
 });
 
@@ -720,6 +720,34 @@ it('cleans up failed and fully deleted volume backup execution records', functio
         ->and($deleted->fresh())->toBeNull();
 });
 
+it('preserves retired archive entries when their state could not be removed', function (string $cleanup, string $status) {
+    InstanceSettings::unguarded(fn () => InstanceSettings::create(['id' => 0]));
+    $team = Team::factory()->create();
+    signInForVolumeBackups($this, $team);
+    [$application, $volume] = createVolumeBackupApplication($team);
+    $backup = $volume->scheduledBackups()->create(['team_id' => $team->id, 'frequency' => 'daily']);
+    $retired = $backup->executions()->create([
+        'status' => $status, 'archive_period' => 'weekly-test',
+        'local_storage_deleted' => $status === 'success',
+    ]);
+    $state = '.streams/'.$retired->uuid.'/archive.snar';
+    fakeRemoteProcesses([
+        '*'.$state.'*' => Process::result(errorOutput: 'SSH connection failed', exitCode: 255),
+        '*' => '',
+    ]);
+    $component = Livewire::test(VolumeBackups::class, ['storage' => $volume, 'resource' => $application]);
+
+    $component->call($cleanup)->assertDispatched('error');
+    expect($retired->fresh())->not->toBeNull();
+
+    fakeRemoteProcesses([]);
+    $component->call($cleanup)->assertDispatched('success');
+    expect($retired->fresh())->toBeNull();
+})->with([
+    'failed' => ['cleanupFailed', 'failed'],
+    'deleted' => ['cleanupDeleted', 'success'],
+]);
+
 it('deletes an individual volume backup archive and execution', function () {
     InstanceSettings::unguarded(fn () => InstanceSettings::create(['id' => 0]));
     Process::fake();
@@ -744,6 +772,36 @@ it('deletes an individual volume backup archive and execution', function () {
     expect($execution->fresh())->toBeNull();
     Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'rm -f')
         && str_contains(remoteProcessScript($process), 'archive.tar.gz'));
+});
+
+it('keeps the differential reference when its remote copy is retained', function () {
+    InstanceSettings::unguarded(fn () => InstanceSettings::create(['id' => 0]));
+    Process::fake();
+    $team = Team::factory()->create();
+    signInForVolumeBackups($this, $team);
+    [$application, $volume] = createVolumeBackupApplication($team);
+    $storage = S3Storage::create([
+        'team_id' => $team->id, 'name' => 'Remote archive', 'region' => 'us-east-1',
+        'endpoint' => 'https://s3.example.com', 'bucket' => 'backups', 'key' => 'key', 'secret' => 'secret', 'is_usable' => true,
+    ]);
+    $backup = $volume->scheduledBackups()->create(['team_id' => $team->id, 'frequency' => 'daily']);
+    $base = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/base.tar.gz', 'archive_period' => 'weekly-test',
+    ]);
+    $delta = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/delta.tar.gz',
+        'archive_period' => 'weekly-test', 'archive_base_id' => $base->id,
+    ]);
+    $delta->s3Replicas()->create(['s3_storage_id' => $storage->id, 's3_uploaded' => true]);
+
+    Livewire::test(VolumeBackups::class, ['storage' => $volume, 'resource' => $application])
+        ->call('deleteBackup', $delta->id, 'password')
+        ->assertDispatched('success');
+
+    $this->assertModelExists($delta);
+    expect($delta->refresh()->local_storage_deleted)->toBeTrue()
+        ->and($delta->hasLiveS3Copies())->toBeTrue()
+        ->and($delta->archive_base_id)->toBe($base->id);
 });
 
 it('deletes an individual S3 archive from the storage recorded on its execution', function () {
@@ -1110,7 +1168,7 @@ it('creates a local scheduled backup for a persistent volume', function () {
         ->set('retentionAmountLocally', 5)
         ->set('retentionDaysLocally', 14)
         ->set('retentionMaxStorageLocally', 1.5)
-        ->set('stopDuringBackup', true)
+        ->set('keepContainersRunning', false)
         ->set('missingBackupNotificationDays', 3)
         ->call('save')
         ->assertDispatched('success');
@@ -1305,10 +1363,10 @@ it('saves the archive behavior immediately and the local copy with the S3 form',
     $s3Component->set('disableLocalBackup', true)->call('save')->assertDispatched('success');
     expect($backup->refresh()->disable_local_backup)->toBeTrue();
 
-    $generalComponent->set('stopDuringBackup', true)->call('instantSave')->assertDispatched('success');
+    $generalComponent->set('keepContainersRunning', false)->assertDispatched('success');
     expect($backup->refresh()->stop_during_backup)->toBeTrue();
 
-    $generalComponent->set('stopDuringBackup', false)->call('instantSave')->assertDispatched('success');
+    $generalComponent->set('keepContainersRunning', true)->assertDispatched('success');
     expect($backup->refresh()->stop_during_backup)->toBeFalse();
 });
 
@@ -1708,7 +1766,7 @@ it('deletes disabled volume backup archives before deleting their application', 
         && str_contains(remoteProcessScript($process), 'application-delete.tar.gz'));
 });
 
-it('marks a running execution failed even when the job instance lost its execution state', function () {
+it('marks a running execution failed even when the job instance lost its execution state', function (bool $legacy) {
     Process::fake();
     $team = Team::factory()->create();
     [$application, $volume] = createVolumeBackupApplication($team);
@@ -1716,21 +1774,28 @@ it('marks a running execution failed even when the job instance lost its executi
         'team_id' => $team->id,
         'frequency' => 'daily',
     ]);
+    $job = new VolumeBackupJob($backup);
+    if ($legacy) {
+        $job->archiveExecutionUuid = null;
+    }
     $execution = ScheduledVolumeBackupExecution::create([
+        'uuid' => $job->archiveExecutionUuid,
         'scheduled_volume_backup_id' => $backup->id,
         'status' => 'running',
         'filename' => '/data/coolify/backups/volumes/test/timed-out.tar.gz',
     ]);
 
-    (new VolumeBackupJob($backup))->failed(new RuntimeException('Worker timed out'));
+    $other = $backup->executions()->create(['backup_mode' => 'incremental', 'status' => 'running']);
+    unserialize(serialize($job))->failed(new RuntimeException('Worker timed out'));
 
-    expect($execution->fresh()->status)->toBe('failed')
+    expect($other->fresh()->status)->toBe('running')
+        ->and($execution->fresh()->status)->toBe('failed')
         ->and($execution->fresh()->message)->toBe('Worker timed out')
         ->and($execution->fresh()->finished_at)->not->toBeNull()
         ->and($execution->fresh()->filename)->toBeNull();
     Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'rm -f')
         && str_contains(remoteProcessScript($process), 'timed-out.tar.gz'));
-});
+})->with(['archive with a receipt UUID' => false, 'legacy archive' => true]);
 
 it('archives a named volume using the server compression CPU percentage', function (int $compressionCpuPercentage) {
     config(['broadcasting.default' => 'null']);
@@ -1841,7 +1906,7 @@ it('keeps the upload destination on the volume backup execution', function () {
     ]);
     $sshDisk = Storage::fake('ssh-keys');
     $disk = Mockery::mock();
-    $disk->shouldReceive('files')->zeroOrMoreTimes()->andReturn([]);
+    $disk->shouldReceive('getClient->listObjectsV2')->zeroOrMoreTimes()->andReturn([]);
     $disk->shouldReceive('delete')->zeroOrMoreTimes()->andReturnTrue();
     Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
     Storage::shouldReceive('build')->zeroOrMoreTimes()->andReturn($disk);
@@ -1885,7 +1950,7 @@ it('streams S3-only volume backups with Content-MD5 on Object Lock buckets and w
     ]);
     $sshDisk = Storage::fake('ssh-keys');
     $disk = Mockery::mock(FilesystemAdapter::class);
-    $disk->shouldReceive('files')->once()->andReturn([]);
+    $disk->shouldReceive('getClient->listObjectsV2')->once()->andReturn([]);
     $disk->shouldReceive('delete')->zeroOrMoreTimes()->andReturnTrue();
     Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
     Storage::shouldReceive('build')->once()->andReturn($disk);
@@ -1947,7 +2012,7 @@ it('fails an unsupported S3 stream without falling back to a local archive', fun
     ]);
     $sshDisk = Storage::fake('ssh-keys');
     $disk = Mockery::mock(FilesystemAdapter::class);
-    $disk->shouldReceive('files')->zeroOrMoreTimes()->andReturn([]);
+    $disk->shouldReceive('getClient->listObjectsV2')->zeroOrMoreTimes()->andReturn([]);
     $disk->shouldReceive('delete')->once()->andReturnTrue();
     Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
     Storage::shouldReceive('build')->zeroOrMoreTimes()->andReturn($disk);
@@ -1996,7 +2061,7 @@ it('keeps local-first archive creation and mc copy when retaining a local volume
     ]);
     $sshDisk = Storage::fake('ssh-keys');
     $disk = Mockery::mock(FilesystemAdapter::class);
-    $disk->shouldReceive('files')->once()->andReturn([]);
+    $disk->shouldReceive('getClient->listObjectsV2')->once()->andReturn([]);
     $disk->shouldReceive('delete')->zeroOrMoreTimes()->andReturnTrue();
     Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
     Storage::shouldReceive('build')->once()->andReturn($disk);
@@ -2165,7 +2230,7 @@ it('removes retained S3 archives from the storage recorded on each execution', f
         ->and($newExecution->fresh()->s3_storage_deleted)->toBeFalse();
 });
 
-it('does not query execution history when local retention is unlimited', function () {
+it('queries only bounded retired archive state when local retention is unlimited', function () {
     $team = Team::factory()->create();
     [$application, $volume, $server] = createVolumeBackupApplication($team);
     $backup = $volume->scheduledBackups()->create([
@@ -2192,7 +2257,8 @@ it('does not query execution history when local retention is unlimited', functio
         ->filter(fn (array $query): bool => str_contains($query['query'], 'scheduled_volume_backup_executions'))
         ->filter(fn (array $query): bool => str_starts_with(strtolower(ltrim($query['query'])), 'select'));
 
-    expect($executionQueries)->toBeEmpty();
+    expect($executionQueries)->toHaveCount(1)
+        ->and($executionQueries->first()['query'])->toContain('archive_period', 'local_storage_deleted', 'limit 100');
 });
 
 it('keeps a successful backup successful when retention cleanup fails', function () {
@@ -2389,7 +2455,9 @@ it('retries container recovery when a timed out backup left a container stopped'
         'team_id' => $team->id,
         'frequency' => 'daily',
     ]);
+    $job = new VolumeBackupJob($backup);
     $execution = ScheduledVolumeBackupExecution::create([
+        'uuid' => $job->archiveExecutionUuid,
         'scheduled_volume_backup_id' => $backup->id,
         'status' => 'running',
         'stop_recovery_pending' => true,
@@ -2399,7 +2467,7 @@ it('retries container recovery when a timed out backup left a container stopped'
         '*docker start*' => Process::result(errorOutput: 'daemon unavailable', exitCode: 1),
     ]);
 
-    (new VolumeBackupJob($backup))->failed(new RuntimeException('Worker timed out'));
+    unserialize(serialize($job))->failed(new RuntimeException('Worker timed out'));
 
     expect($execution->fresh()->status)->toBe('failed')
         ->and($execution->fresh()->message)->toContain('Container recovery failed')
@@ -2559,7 +2627,9 @@ it('keeps the S3 key tracked when interrupted upload cleanup must be retried', f
         'frequency' => 'daily',
         'save_s3' => true,
     ]);
+    $job = new VolumeBackupJob($backup);
     $execution = ScheduledVolumeBackupExecution::create([
+        'uuid' => $job->archiveExecutionUuid,
         'scheduled_volume_backup_id' => $backup->id,
         's3_storage_id' => $s3Storage->id,
         'status' => 'running',
@@ -2571,7 +2641,7 @@ it('keeps the S3 key tracked when interrupted upload cleanup must be retried', f
     $disk->shouldReceive('delete')->once()->andReturnFalse();
     Storage::shouldReceive('build')->once()->andReturn($disk);
 
-    (new VolumeBackupJob($backup))->failed(new RuntimeException('Worker timed out'));
+    unserialize(serialize($job))->failed(new RuntimeException('Worker timed out'));
 
     expect($execution->fresh()->filename)->toBe('/data/coolify/backups/volumes/test/interrupted.tar.gz')
         ->and($execution->fresh()->s3_cleanup_pending)->toBeTrue();
@@ -2901,3 +2971,31 @@ it('fails the volume archive only on fatal tar errors', function (int $tarExitCo
     'file changed as we read it' => [1, 0],
     'fatal error' => [2, 2],
 ]);
+
+it('preserves a backup that retires during manual history cleanup', function () {
+    InstanceSettings::unguarded(fn () => InstanceSettings::create(['id' => 0]));
+    $team = Team::factory()->create();
+    signInForVolumeBackups($this, $team);
+    [$application, $volume] = createVolumeBackupApplication($team);
+    $backup = $volume->scheduledBackups()->create(['team_id' => $team->id, 'frequency' => 'daily']);
+    $retired = $backup->executions()->create([
+        'status' => 'success', 'archive_period' => 'weekly-test',
+        'local_storage_deleted' => true,
+    ]);
+    $concurrent = $backup->executions()->create([
+        'status' => 'success', 'archive_period' => 'weekly-test',
+        'local_storage_deleted' => false,
+    ]);
+    fakeRemoteProcesses([
+        '*.streams/'.$retired->uuid.'/archive.snar*' => function () use ($concurrent) {
+            $concurrent->update(['local_storage_deleted' => true]);
+
+            return Process::result();
+        },
+    ]);
+
+    Livewire::test(VolumeBackups::class, ['storage' => $volume, 'resource' => $application])
+        ->call('cleanupDeleted')->assertDispatched('success');
+
+    expect($retired->fresh())->toBeNull()->and($concurrent->fresh())->not->toBeNull();
+});

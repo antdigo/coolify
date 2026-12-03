@@ -1195,6 +1195,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -1203,6 +1212,17 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "every_run",
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -1520,6 +1540,9 @@
                                     "null"
                                 ]
                             },
+                            "domain_endpoints": {
+                                "type": "object"
+                            },
                             "domain_port_overrides": {
                                 "type": "object"
                             },
@@ -1656,6 +1679,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -1664,6 +1696,17 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "every_run",
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -2211,6 +2254,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -2219,6 +2271,17 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "every_run",
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -2776,6 +2839,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -2784,6 +2856,17 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "every_run",
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -3329,6 +3412,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -3337,6 +3429,17 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "every_run",
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -3894,6 +3997,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -3902,6 +4014,17 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "every_run",
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -4435,6 +4558,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -4443,6 +4575,17 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "every_run",
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -4976,6 +5119,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -4984,6 +5136,17 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "every_run",
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -5505,6 +5668,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -5513,6 +5685,17 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "every_run",
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -6040,6 +6223,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -6048,6 +6240,17 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "every_run",
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -6545,6 +6748,15 @@
                         ],
                         "additionalProperties": false,
                         "properties": {
+                            "backup_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "full",
+                                    "incremental"
+                                ],
+                                "default": "full",
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
+                            },
                             "disable_local_backup": {
                                 "type": "boolean"
                             },
@@ -6553,6 +6765,17 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "every_run",
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "every_run",
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",

@@ -4,7 +4,6 @@ namespace App\Actions\Shared;
 
 use App\Jobs\VolumeBackupJob;
 use App\Models\ScheduledVolumeBackup;
-use App\Models\ScheduledVolumeBackupExecution;
 use App\Models\Server;
 use Illuminate\Support\Facades\Cache;
 use Lorisleiva\Actions\Concerns\AsAction;
@@ -35,28 +34,9 @@ class DeleteScheduledVolumeBackup
                 throw new \RuntimeException('Wait for the running storage backup and recovery operations to finish before deleting this schedule.');
             }
 
-            if ($deleteLocalArchives) {
-                $localFilenames = $backup->executions()
-                    ->where('local_storage_deleted', false)
-                    ->pluck('filename')
-                    ->filter()
-                    ->all();
-
-                if ($localFilenames !== []) {
-                    $server ??= $backup->server();
-                    if (! $server) {
-                        throw new \RuntimeException('The server is unavailable, so local backup archives cannot be deleted.');
-                    }
-
-                    deleteBackupsLocally($localFilenames, $server, throwError: true);
-                }
-            }
-
-            if ($deleteS3Archives) {
-                $backup->executions()
-                    ->whereHas('s3Replicas', fn ($query) => $query->where('s3_uploaded', true)->where('s3_storage_deleted', false))
-                    ->get()
-                    ->each(fn (ScheduledVolumeBackupExecution $execution) => $execution->deleteS3Copies());
+            if ($deleteLocalArchives || $deleteS3Archives) {
+                app(PruneVolumeBackups::class)->handle($backup, $server ?? $backup->server(), 'volume-backup-'.$backup->uuid,
+                    time() + $backup->timeout, $deleteLocalArchives, $deleteS3Archives);
             }
 
             $backup->delete();

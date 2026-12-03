@@ -2,7 +2,7 @@
     <x-unsaved-bar action="save" />
 
     <x-application.settings-section title="Backup schedule"
-        description="Choose when this storage is archived and how long each backup may run.">
+        description="Choose what kind of backup to run, when it runs, and its maximum runtime.">
         <x-slot:actions>
             {{-- Below xl the header bar is hidden, so keep the buttons here. --}}
             <div @class(['flex items-center gap-2', 'xl:hidden' => $actionsInHeader && $backup])>
@@ -27,19 +27,32 @@
         </div>
 
         <x-callout type="warning" title="File-level consistency">
-            Archives created while the application writes to this storage can be inconsistent. Stopping containers
-            during the archive is safer, but briefly interrupts the application.
-            <div class="mt-4">
-                <x-forms.listbox id="stopDuringBackup" label="Archive behavior" live onChange="instantSave"
-                    :options="[
-                        ['value' => false, 'label' => 'Keep containers running'],
-                        ['value' => true, 'label' => 'Stop containers during archive'],
-                    ]" />
-            </div>
+            Backups made while the application writes to this storage can be inconsistent. Stopping containers
+            improves consistency and briefly interrupts the application.
+            @if ($fullBackupFrequency === 'every_run')
+                <div class="mt-3">
+                    <x-forms.checkbox id="keepContainersRunning" label="Keep containers running" live
+                        :checked="$keepContainersRunning" canGate="manageBackups" :canResource="$resource" />
+                </div>
+            @else
+                <p class="mt-2">Differential backup schedules keep containers running.</p>
+            @endif
         </x-callout>
 
+        <div class="mt-4 max-w-md">
+            <x-forms.listbox id="fullBackupFrequency" label="Full backup frequency" live onChange="instantSave"
+                canGate="manageBackups" :canResource="$resource"
+                helper="Every run creates a full archive. For weekly, monthly or one-time full backups, runs between full backups save files changed since the full archive."
+                :options="[
+                    ['value' => 'every_run', 'label' => 'Every run'],
+                    ['value' => 'weekly', 'label' => 'Weekly'],
+                    ['value' => 'monthly', 'label' => 'Monthly'],
+                    ['value' => 'once', 'label' => 'Once'],
+                ]" />
+        </div>
+
         <div class="mt-4 grid gap-4 lg:grid-cols-2">
-            <x-forms.input id="frequency" label="Frequency" required
+            <x-forms.input id="frequency" label="Backup frequency" required
                 helper="Use every_minute, hourly, daily, weekly, monthly, yearly, or a cron expression." />
             <x-forms.input id="timezone" label="Timezone" disabled
                 helper="Uses the backup server timezone, or the instance timezone when none is configured." required />

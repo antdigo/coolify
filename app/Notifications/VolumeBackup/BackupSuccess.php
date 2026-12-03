@@ -15,7 +15,7 @@ use Illuminate\Notifications\Messages\MailMessage;
 
 /**
  * With a warning, it goes to the failure channels: then it is sent at most once a day until a run has no warning again.
- * A failed upload is a warning too: the local archive is a usable backup, but the remote copy is missing.
+ * An upload failure can leave a usable archive at another destination or on the source server.
  */
 class BackupSuccess extends CustomEmailNotification implements ThrottledNotification
 {
@@ -27,8 +27,11 @@ class BackupSuccess extends CustomEmailNotification implements ThrottledNotifica
 
     public ?string $url = null;
 
-    public function __construct(public ScheduledVolumeBackup $backup, public ?string $warning = null, public bool $uploadFailed = false)
+    public ?string $snapshotId = null;
+
+    public function __construct(public ScheduledVolumeBackup $backup, public ?string $warning = null, public bool $uploadFailed = false, ?string $snapshotId = null)
     {
+        $this->snapshotId = $snapshotId;
         $this->onQueue('high');
         $resource = $backup->targetResource();
         $this->resourceName = $resource?->name ?? 'Unknown resource';
@@ -77,7 +80,11 @@ class BackupSuccess extends CustomEmailNotification implements ThrottledNotifica
     public function summary(): string
     {
         if ($this->uploadFailed) {
-            return "Storage backup of {$this->target} ({$this->resourceName}) was created on the server, but the upload to the backup storage failed. The local archive is kept. {$this->warning}";
+            if ($this->snapshotId !== null) {
+                return "Snapshot {$this->snapshotId} of {$this->target} ({$this->resourceName}) was saved. Retry the failed delivery from Backups. {$this->warning}";
+            }
+
+            return "Storage backup of {$this->target} ({$this->resourceName}) was created, but the upload to the backup storage failed. Confirmed copies remain available. {$this->warning}";
         }
 
         $summary = "Storage backup of {$this->target} ({$this->resourceName}) was successful.";

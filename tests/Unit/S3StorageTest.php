@@ -74,7 +74,7 @@ test('S3Storage model fillable attributes are configured correctly', function ()
 
 test('S3Storage connection validation uses short s3 client timeouts', function () {
     $disk = Mockery::mock(FilesystemAdapter::class);
-    $disk->expects('files')->once()->andReturn([]);
+    $disk->expects('getClient->listObjectsV2')->once()->andReturn([]);
 
     Storage::expects('build')
         ->once()
@@ -162,14 +162,42 @@ test('S3Storage detects the URL style from the endpoint host', function (?string
     'empty' => [null, true],
 ]);
 
+test('a volume upload requests one entry from its archive prefix', function () {
+    $prefix = 'data/coolify/backups/volumes/team-1/target';
+    $disk = Mockery::mock(FilesystemAdapter::class);
+    $disk->expects('getClient->listObjectsV2')->once()->with([
+        'Bucket' => 'backups', 'Prefix' => $prefix.'/', 'Delimiter' => '/', 'MaxKeys' => 1,
+    ])->andReturn(['IsTruncated' => true, 'NextContinuationToken' => 'next-page']);
+    Storage::expects('build')->once()->andReturn($disk);
+    $storage = (new S3Storage)->setRawAttributes(['region' => 'us-east-1', 'bucket' => 'backups', 'endpoint' => 'https://s3.amazonaws.com']);
+
+    $storage->testConnection(backupPrefix: '/'.$prefix);
+
+    expect($storage->is_usable)->toBeTrue();
+});
+
+test('a volume prefix failure keeps the shared storage available to other backups', function () {
+    $prefix = 'data/coolify/backups/volumes/team-1/target';
+    $disk = Mockery::mock(FilesystemAdapter::class);
+    $disk->expects('getClient->listObjectsV2')->once()->with(['Bucket' => 'backups', 'Prefix' => $prefix.'/', 'Delimiter' => '/', 'MaxKeys' => 1])
+        ->andThrow(new RuntimeException('AccessDenied'));
+    Storage::expects('build')->once()->andReturn($disk);
+    $storage = (new S3Storage)->setRawAttributes([
+        'region' => 'us-east-1', 'bucket' => 'backups', 'endpoint' => 'https://s3.amazonaws.com', 'is_usable' => true,
+    ]);
+
+    expect(fn () => $storage->testConnection(backupPrefix: '/'.$prefix))->toThrow(RuntimeException::class, 'AccessDenied');
+    expect($storage->is_usable)->toBeTrue();
+});
+
 test('S3Storage connection validation switches to virtual-hosted-style URLs when the provider rejects path-style URLs', function () {
     $pathStyleDisk = Mockery::mock(FilesystemAdapter::class);
-    $pathStyleDisk->expects('files')->once()->andThrow(new RuntimeException(
+    $pathStyleDisk->expects('getClient->listObjectsV2')->once()->andThrow(new RuntimeException(
         'Unable to list contents',
         previous: new RuntimeException('AWS HTTP error: SecondLevelDomainForbidden (client): Please use virtual hosted style to access.'),
     ));
     $virtualHostedDisk = Mockery::mock(FilesystemAdapter::class);
-    $virtualHostedDisk->expects('files')->once()->andReturn([]);
+    $virtualHostedDisk->expects('getClient->listObjectsV2')->once()->andReturn([]);
     Storage::expects('build')->with(Mockery::on(fn (array $config) => $config['use_path_style_endpoint'] === true))->once()->andReturn($pathStyleDisk);
     Storage::expects('build')->with(Mockery::on(fn (array $config) => $config['use_path_style_endpoint'] === false))->once()->andReturn($virtualHostedDisk);
 
@@ -185,7 +213,7 @@ test('S3Storage connection validation switches to virtual-hosted-style URLs when
 test('S3Storage connection validation keeps path-style URLs when the virtual-hosted-style test also fails', function () {
     $pathStyleError = new RuntimeException('AWS HTTP error: PathStyleDomainForbidden (client): use a virtual-styled domain');
     $disk = Mockery::mock(FilesystemAdapter::class);
-    $disk->expects('files')->twice()->andThrow($pathStyleError, new RuntimeException('AccessDenied'));
+    $disk->expects('getClient->listObjectsV2')->twice()->andThrow($pathStyleError, new RuntimeException('AccessDenied'));
     Storage::expects('build')->twice()->andReturn($disk);
 
     $s3Storage = new S3Storage;
@@ -198,7 +226,7 @@ test('S3Storage connection validation keeps path-style URLs when the virtual-hos
 
 test('S3Storage connection validation does not retry other errors', function () {
     $disk = Mockery::mock(FilesystemAdapter::class);
-    $disk->expects('files')->once()->andThrow(new RuntimeException('AccessDenied'));
+    $disk->expects('getClient->listObjectsV2')->once()->andThrow(new RuntimeException('AccessDenied'));
     Storage::expects('build')->once()->andReturn($disk);
 
     $s3Storage = new S3Storage;
@@ -210,7 +238,7 @@ test('S3Storage connection validation does not retry other errors', function () 
 
 test('S3Storage connection validation returns friendly timeout error', function () {
     $disk = Mockery::mock(FilesystemAdapter::class);
-    $disk->expects('files')
+    $disk->expects('getClient->listObjectsV2')
         ->once()
         ->andThrow(new RuntimeException('cURL error 28: Operation timed out after 15000 milliseconds'));
 

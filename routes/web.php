@@ -696,8 +696,8 @@ Route::middleware(['auth'])->group(function () {
                 return response()->json(['message' => 'Team not found.'], 404);
             }
             $resource = $execution->scheduledVolumeBackup->targetResource();
-            if (is_null($resource) || ! auth()->user()->can('update', $resource)) {
-                return response()->json(['message' => 'You need write access on this resource to download its backups.'], 403);
+            if (is_null($resource) || ! auth()->user()->can('manageBackups', $resource)) {
+                return response()->json(['message' => 'You need permission to manage backups for this resource.'], 403);
             }
             if (blank($execution->filename)) {
                 return response()->json(['message' => 'Backup not found locally on the server.'], 404);

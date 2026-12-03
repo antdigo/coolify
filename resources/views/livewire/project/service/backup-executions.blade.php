@@ -14,18 +14,66 @@
             <div class="flex flex-col gap-5">
                 <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
                     <div><p class="text-xs text-neutral-500 dark:text-fg-dim">Target</p><p class="mt-1 text-sm font-medium">{{ $selectedExecution['target'] }}</p></div>
-                    <div><p class="text-xs text-neutral-500 dark:text-fg-dim">Status</p><p class="mt-1 text-sm font-medium">{{ str($selectedExecution['status'])->headline() }}</p></div>
+                    <div><p class="text-xs text-neutral-500 dark:text-fg-dim">Status</p><p class="mt-1 text-sm font-medium">{{ $selectedExecution['status_label'] }}</p></div>
                     <div><p class="text-xs text-neutral-500 dark:text-fg-dim">Started</p><p class="mt-1 text-sm font-medium" title="{{ $selectedExecution['started_at']->diffForHumans() }}">{{ formatDateInServerTimezone($selectedExecution['started_at'], $server) }}</p></div>
                     <div><p class="text-xs text-neutral-500 dark:text-fg-dim">{{ $selectedExecution['status'] === 'running' ? 'Running for' : 'Ended' }}</p><p class="mt-1 text-sm font-medium">@if ($selectedExecution['status'] === 'running'){{ calculateDuration($selectedExecution['started_at'], now()) }}@else{{ formatDateInServerTimezone($selectedExecution['finished_at'], $server) }}<span class="block text-xs font-normal text-neutral-500 dark:text-fg-dim">Took {{ calculateDuration($selectedExecution['started_at'], $selectedExecution['finished_at']) }}</span>@endif</p></div>
-                    <div><p class="text-xs text-neutral-500 dark:text-fg-dim">Size</p><p class="mt-1 text-sm font-medium">{{ $selectedExecution['size'] ? formatBytes($selectedExecution['size']) : '-' }}</p></div>
+                    <div><p class="text-xs text-neutral-500 dark:text-fg-dim">{{ $selectedExecution['incremental'] ? 'Data added' : 'Size' }}</p><p class="mt-1 text-sm font-medium">{{ $selectedExecution['size'] || $selectedExecution['snapshot_id'] ? formatBytes($selectedExecution['size']) : '-' }}</p></div>
                 </div>
-                @if ($selectedExecution['filename'])
+                @if ($selectedExecution['incremental'])
+                    <div class="grid gap-4 sm:grid-cols-2">
+                        @if ($selectedExecution['snapshot_id'])
+                            <x-forms.copy-input label="Source snapshot ID" :text="$selectedExecution['snapshot_id']" />
+                        @endif
+                        @if ($selectedExecution['repository_path'])
+                            <x-forms.copy-input label="Repository path" :text="$selectedExecution['repository_path']" />
+                        @endif
+                    </div>
+                    @if ($selectedExecution['local_snapshot'])
+                        <x-status-badge label="Local repository" :status="$selectedExecution['local_status']"
+                            :type="match ($selectedExecution['local_status']) { 'Available' => 'success', 'Partial' => 'warning', default => 'neutral' }" />
+                    @endif
+                    @if ($selectedExecution['destinations'])
+                        <div class="flex flex-col gap-2">
+                            <h3 class="text-sm font-medium">Snapshot destinations</h3>
+                            @foreach ($selectedExecution['destinations'] as $destination)
+                                <div wire:key="service-snapshot-destination-{{ $destination['id'] }}" class="grid items-center gap-2 sm:grid-cols-2">
+                                    <x-status-badge :label="$destination['name']" :status="$destination['status']"
+                                        :type="match ($destination['status']) { 'Delivered' => 'success', 'Failed' => 'error', 'Partial' => 'warning', default => 'neutral' }" />
+                                    @if ($destination['snapshot_id'])
+                                        <x-forms.copy-input :text="$destination['snapshot_id']" />
+                                    @endif
+                                </div>
+                            @endforeach
+                        </div>
+                    @endif
+                @elseif ($selectedExecution['filename'])
                     <div>
                         <p class="text-xs text-neutral-500 dark:text-fg-dim">Backup path</p>
                         <div class="mt-1 flex items-center gap-2 rounded-md bg-neutral-100 p-3 dark:bg-black/20">
                             <code class="min-w-0 flex-1 overflow-x-auto text-xs">{{ $selectedExecution['filename'] }}</code>
                             <x-copy-button :value="$selectedExecution['filename']" label="Copy backup path" />
                         </div>
+                    </div>
+                @endif
+                @if ($selectedExecution['can_retry_delivery'])
+                    @can('manageBackups', $service)
+                        <div>
+                            <x-forms.button type="button" wire:click="retryDelivery('{{ $selectedExecution['uuid'] }}')"
+                                wire:loading.attr="disabled" wire:target="retryDelivery">Retry delivery</x-forms.button>
+                        </div>
+                    @endcan
+                @endif
+                @if ($selectedExecution['requires_archive_base'])
+                    <div class="text-sm">
+                        <span>Differential archive</span>
+                        @if ($selectedExecution['archive_base_uuid'])
+                            @can('manageBackups', $service)
+                                <button type="button" class="underline" wire:click="downloadExecution('{{ $selectedExecution['archive_base_uuid'] }}')"
+                                    wire:loading.attr="disabled" wire:target="downloadExecution">Download full archive</button>
+                            @endcan
+                        @else
+                            <span class="text-neutral-500 dark:text-fg-dim">Full archive unavailable</span>
+                        @endif
                     </div>
                 @endif
                 @if ($selectedExecution['message'])
@@ -60,10 +108,10 @@
                 </div>
                 @foreach ($executions as $execution)
                     @php
-                        $statusType = match ($execution['status']) {
-                            'success' => 'success',
-                            'failed' => 'error',
-                            'running' => 'warning',
+                        $statusType = match ($execution['status_label']) {
+                            'Success' => 'success',
+                            'Failed' => 'error',
+                            'Running', 'In progress', 'Partial source', 'Delivery warning', 'S3 warning' => 'warning',
                             default => 'neutral',
                         };
                     @endphp
@@ -79,8 +127,8 @@
                                     class="shrink-0 rounded-full bg-neutral-100 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-neutral-600 dark:bg-white/[0.06] dark:text-fg-dim">S3</span>
                             @endif
                         </span>
-                        <span>{{ $execution['type'] }}</span><span>{{ $execution['schedule'] }}</span>
-                        <span><x-status-badge :status="str($execution['status'])->headline()" :type="$statusType" /></span>
+                        <span>{{ $execution['type'] }}@if ($execution['incremental'])<span class="block text-[11px] text-neutral-500 dark:text-fg-dim">Incremental snapshot</span>@endif</span><span>{{ $execution['schedule'] }}</span>
+                        <span><x-status-badge :status="$execution['status_label']" :type="$statusType" /></span>
                         <span>
                             <span class="block text-[11px] text-neutral-500 dark:text-fg-faint" tabindex="0"
                                 title="Started: {{ formatDateInServerTimezone($execution['started_at'], $server) }}@if ($execution['status'] !== 'running')&#10;Ended: {{ formatDateInServerTimezone($execution['finished_at'], $server) }}@endif">
@@ -92,7 +140,7 @@
                                 @endif
                             </span>
                         </span>
-                        <span>{{ $execution['size'] ? formatBytes($execution['size']) : '-' }}</span>
+                        <span>{{ $execution['size'] || $execution['snapshot_id'] ? formatBytes($execution['size']) : '-' }}@if ($execution['snapshot_id']) added @endif</span>
                         <span class="flex justify-end">
                             @if ($execution['download_url'] && $s3Downloads)
                                 <button type="button" wire:click.stop="downloadExecution('{{ $execution['uuid'] }}')"

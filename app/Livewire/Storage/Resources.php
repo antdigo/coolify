@@ -108,9 +108,11 @@ class Resources extends Component
         $this->auditVolumeBackupUpdated($backup, $changedFields);
         unset($this->selectedVolumeStorages[$backupId]);
 
-        $this->dispatch('success', 'Storage removed.', $backup->save_s3
-            ? 'This storage was removed from the schedule destinations.'
-            : 'S3 backup has been disabled for this schedule.');
+        $this->dispatch('success', 'Storage removed.', match (true) {
+            $backup->missingRemoteDestination() => 'The remote-only schedule is paused until a destination is selected.',
+            $backup->save_s3 => 'This storage was removed from the schedule destinations.',
+            default => 'S3 backup has been disabled for this schedule.',
+        });
     }
 
     public function moveVolumeBackup(int $backupId): void
@@ -140,6 +142,12 @@ class Resources extends Component
         }
 
         $this->authorize('update', $newStorage);
+
+        if ($backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL && ! $newStorage->supportsIncrementalVolumeBackup()) {
+            $this->dispatch('error', 'Select a compatible remote storage for incremental backups.');
+
+            return;
+        }
 
         $changedFields = $this->replaceStorage($backup, $newStorage->id);
 
@@ -185,8 +193,11 @@ class Resources extends Component
             $changedFields[] = 's3_storage_id';
         }
         if ($storageIds->isEmpty() && $backup->save_s3) {
-            $backup->update(['save_s3' => false]);
-            $changedFields[] = 'save_s3';
+            $field = $backup instanceof ScheduledVolumeBackup && $backup->isRemoteOnlySnapshot() ? 'enabled' : 'save_s3';
+            if ($backup->{$field}) {
+                $backup->update([$field => false]);
+                $changedFields[] = $field;
+            }
         }
 
         return $changedFields;
@@ -250,7 +261,7 @@ class Resources extends Component
 
         $allStorages = S3Storage::where('team_id', $this->storage->team_id)
             ->orderBy('name')
-            ->get(['id', 'name', 'is_usable']);
+            ->get(['id', 'name', 'type', 'is_usable', 'endpoint', 'skip_tls_verification']);
 
         $volumeBackups = $this->backupsUsingStorage(ScheduledVolumeBackup::query())
             ->where('save_s3', true)

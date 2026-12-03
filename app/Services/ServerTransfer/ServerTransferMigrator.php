@@ -327,7 +327,7 @@ class ServerTransferMigrator
         $onServer = fn ($schedule) => $schedule && (int) $schedule->server()?->id === (int) $server->id;
         $running = fn (string $model, string $schedule) => $model::query()
             ->where('status', 'running')
-            ->where('created_at', '>', now()->subDay())
+            ->where($model === ScheduledVolumeBackupExecution::class ? 'updated_at' : 'created_at', '>', now()->subDay())
             ->with($schedule)
             ->get()
             ->filter(fn (Model $execution) => $onServer($execution->{$schedule}))

@@ -1,5 +1,7 @@
 <?php
 
+use App\Actions\Shared\RunIncrementalVolumeBackup;
+use App\Jobs\VolumeBackupJob;
 use App\Models\Application;
 use App\Models\Environment;
 use App\Models\InstanceSettings;
@@ -16,6 +18,7 @@ use App\Models\StandalonePostgresql;
 use App\Models\Team;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Str;
@@ -480,4 +483,127 @@ it('does not read storage backup schedules of another team', function () {
         ->getJson("/api/v1/applications/{$this->application->uuid}/storages/{$otherVolume->uuid}/backups")
         ->assertNotFound()
         ->assertJsonPath('message', 'Storage not found.');
+});
+
+it('accepts a prefix-scoped S3 destination for incremental volume backups', function () {
+    // Prefix-scoped S3 keys can fail the archive mode's bucket-root probe.
+    $this->s3Storage->update(['is_usable' => false]);
+    $path = "/api/v1/applications/{$this->application->uuid}/storages/{$this->volume->uuid}/backups";
+
+    $this->withHeaders($this->headers)->putJson($path, [
+        'frequency' => 'daily',
+        'backup_mode' => 'incremental',
+        'save_s3' => true,
+        's3_storage_uuid' => $this->s3Storage->uuid,
+    ])->assertCreated()->assertJsonPath('backup_mode', 'incremental');
+    $this->withHeaders($this->headers)->getJson($path)
+        ->assertOk()->assertJsonPath('backup_mode', 'incremental')->assertJsonPath('stop_during_backup', false);
+});
+
+it('uses the first submitted remote storage as primary unless a primary is named', function () {
+    $second = $this->s3Storage->replicate(['uuid']);
+    $second->name = 'Second';
+    $second->save();
+    $third = $this->s3Storage->replicate(['uuid']);
+    $third->name = 'Third';
+    $third->save();
+    $path = "/api/v1/applications/{$this->application->uuid}/storages/{$this->volume->uuid}/backups";
+    $destinations = [$third->uuid, $second->uuid, $this->s3Storage->uuid];
+    $schedule = ['frequency' => 'daily', 'backup_mode' => 'incremental', 'save_s3' => true, 's3_storage_uuids' => $destinations];
+
+    $this->withHeaders($this->headers)->putJson($path, $schedule)
+        ->assertCreated()->assertJsonPath('s3_storage_uuids', $destinations);
+    $this->withHeaders($this->headers)->getJson($path)->assertJsonPath('s3_storage_uuid', $third->uuid);
+    $this->withHeaders($this->headers)->putJson($path, [...$schedule, 's3_storage_uuid' => $second->uuid])
+        ->assertOk()->assertJsonPath('s3_storage_uuids', [$second->uuid, $third->uuid, $this->s3Storage->uuid]);
+    $this->withHeaders($this->headers)->getJson($path)->assertJsonPath('s3_storage_uuid', $second->uuid);
+});
+
+it('uses the edited cadence when replacing a schedule read from the API', function (string $cadence) {
+    $path = "/api/v1/applications/{$this->application->uuid}/storages/{$this->volume->uuid}/backups";
+    $this->withHeaders($this->headers)->putJson($path, ['frequency' => 'daily'])->assertCreated();
+    $settings = $this->withHeaders($this->headers)->getJson($path)->assertOk()
+        ->assertJsonPath('full_backup_frequency', 'every_run')->collect()->except(['uuid', 'storage_uuid', 'storage_type'])->all();
+
+    $this->withHeaders($this->headers)->putJson($path, [...$settings, 'full_backup_frequency' => $cadence])
+        ->assertOk()->assertJsonPath('backup_mode', 'incremental')->assertJsonPath('full_backup_frequency', $cadence);
+    $this->withHeaders($this->headers)->putJson($path, [...$settings, 'backup_mode' => 'incremental', 'full_backup_frequency' => 'every_run'])
+        ->assertOk()->assertJsonPath('backup_mode', 'full')->assertJsonPath('full_backup_frequency', 'every_run');
+})->with(['weekly', 'monthly', 'once']);
+
+it('saves monthly local snapshots and can stream them to a validated remote storage', function () {
+    $path = "/api/v1/applications/{$this->application->uuid}/storages/{$this->volume->uuid}/backups";
+    $schedule = ['frequency' => 'daily', 'backup_mode' => 'incremental', 'full_backup_frequency' => 'monthly'];
+
+    $this->withHeaders($this->headers)->putJson($path, $schedule)
+        ->assertCreated()->assertJsonPath('save_s3', false);
+    $this->withHeaders($this->headers)->getJson($path)->assertOk()
+        ->assertJsonPath('full_backup_frequency', 'monthly');
+
+    foreach ([['frequency' => 'daily'], [...$schedule, 'full_backup_frequency' => 'every_run']] as $full) {
+        $this->withHeaders($this->headers)->putJson($path, $full)
+            ->assertOk()->assertJsonPath('backup_mode', 'full')->assertJsonPath('full_backup_frequency', 'every_run');
+    }
+    $this->withHeaders($this->headers)->putJson($path, ['frequency' => 'daily', 'full_backup_frequency' => 'weekly'])
+        ->assertOk()->assertJsonPath('backup_mode', 'incremental')->assertJsonPath('full_backup_frequency', 'weekly');
+
+    $this->s3Storage->forceFill(['type' => 'webdav'])->save();
+    $this->withHeaders($this->headers)->putJson($path, [
+        ...$schedule, 'save_s3' => true, 'disable_local_backup' => true, 's3_storage_uuid' => $this->s3Storage->uuid,
+    ])->assertOk()->assertJsonPath('disable_local_backup', true);
+
+    $this->withHeaders($this->headers)->putJson($path, [...$schedule, 'full_backup_frequency' => 'hourly'])
+        ->assertUnprocessable()->assertJsonValidationErrors('full_backup_frequency');
+});
+
+it('requires a new destination or an explicit local schedule when the last remote-only destination disappears', function () {
+    Bus::fake([VolumeBackupJob::class]);
+    $path = "/api/v1/applications/{$this->application->uuid}/storages/{$this->volume->uuid}/backups";
+    $schedule = ['frequency' => 'daily', 'backup_mode' => 'incremental'];
+    $this->withHeaders($this->headers)->putJson($path, [
+        ...$schedule, 'save_s3' => true, 'disable_local_backup' => true, 's3_storage_uuid' => $this->s3Storage->uuid,
+    ])->assertCreated();
+    $this->s3Storage->delete();
+
+    $this->withHeaders($this->headers)->putJson($path, [
+        ...$schedule, 'enabled' => false, 'save_s3' => true, 'disable_local_backup' => true, 'retention_amount_s3' => 3,
+    ])->assertOk()->assertJsonPath('enabled', false)->assertJsonPath('retention_amount_s3', 3);
+    $this->withHeaders($this->headers)->postJson($path.'/run')->assertUnprocessable();
+    $this->withHeaders($this->headers)->putJson($path, [...$schedule, 'enabled' => true])
+        ->assertUnprocessable()->assertJsonValidationErrors('save_s3');
+    Bus::assertNotDispatched(VolumeBackupJob::class);
+
+    $this->withHeaders($this->headers)->putJson($path, [...$schedule, 'save_s3' => false])
+        ->assertOk()->assertJsonPath('disable_local_backup', false);
+    $this->withHeaders($this->headers)->postJson($path.'/run')->assertOk();
+    Bus::assertDispatched(VolumeBackupJob::class);
+});
+
+it('can delete a schedule after a storage with unfinished snapshot cleanup is removed', function () {
+    $path = "/api/v1/applications/{$this->application->uuid}/storages/{$this->volume->uuid}/backups";
+    $this->withHeaders($this->headers)->putJson($path, [
+        'frequency' => 'daily', 'backup_mode' => 'incremental', 'save_s3' => true,
+        'disable_local_backup' => true, 's3_storage_uuid' => $this->s3Storage->uuid,
+    ])->assertCreated();
+    $backup = $this->volume->scheduledBackups()->sole();
+    $repository = RunIncrementalVolumeBackup::repositoryPath(
+        backup_dir().'/volumes/team-1/target', $backup->uuid, $this->s3Storage->uuid, $backup->resticPassword(), null,
+    );
+    $receipts = [];
+    foreach ([false, true] as $alreadyForgotten) {
+        $execution = $backup->executions()->create([
+            'backup_mode' => 'incremental', 'status' => 'failed', 'local_storage_deleted' => true, 'repository_path' => $repository,
+        ]);
+        $receipts[] = $execution->s3Replicas()->create([
+            's3_storage_id' => $this->s3Storage->id, 's3_storage_deleted' => $alreadyForgotten, 'prune_pending' => true,
+        ]);
+    }
+    $this->s3Storage->delete();
+    foreach ($receipts as $receipt) {
+        expect($receipt->refresh()->s3_storage_id)->toBeNull()->and($receipt->prune_pending)->toBeFalse();
+    }
+    // Older releases could leave a detached receipt pending.
+    $receipts[0]->update(['prune_pending' => true]);
+    config(['constants.coolify.restic_backup_password' => str_repeat('r', 64)]);
+    $this->withHeaders($this->headers)->deleteJson($path)->assertOk();
 });

@@ -422,6 +422,8 @@ class ScheduledJobDeliveryService
 
                 ScheduledVolumeBackupExecution::create([
                     'scheduled_volume_backup_id' => $backup->id,
+                    'backup_mode' => $backup->backup_mode,
+                    'local_storage_deleted' => $backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL,
                     'status' => 'failed',
                     'message' => $message,
                     'finished_at' => now(),

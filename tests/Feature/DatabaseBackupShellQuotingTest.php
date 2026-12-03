@@ -116,7 +116,7 @@ it('mounts the backup file in the S3 upload container with --mount, which fails 
         'is_usable' => true,
     ]);
     $disk = Mockery::mock(FilesystemAdapter::class);
-    $disk->shouldReceive('files')->zeroOrMoreTimes()->andReturn([]);
+    $disk->shouldReceive('getClient->listObjectsV2')->zeroOrMoreTimes()->andReturn([]);
     $sshDisk = Storage::fake('ssh-keys');
     Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
     Storage::shouldReceive('build')->zeroOrMoreTimes()->andReturn($disk);

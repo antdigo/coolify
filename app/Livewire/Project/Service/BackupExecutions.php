@@ -2,6 +2,7 @@
 
 namespace App\Livewire\Project\Service;
 
+use App\Jobs\VolumeBackupJob;
 use App\Models\LocalFileVolume;
 use App\Models\LocalPersistentVolume;
 use App\Models\ScheduledDatabaseBackup;
@@ -45,7 +46,8 @@ class BackupExecutions extends Component
 
     public bool $executionModalOpen = false;
 
-    public ?array $selectedExecution = null;
+    #[Locked]
+    public ?string $selectedExecutionUuid = null;
 
     public function getListeners(): array
     {
@@ -85,7 +87,7 @@ class BackupExecutions extends Component
         $this->authorize('view', $this->service);
         $execution = $this->executionQuery($executionUuid)->first();
         abort_unless($execution, 404);
-        $this->selectedExecution = $this->formatExecutions(collect([$execution]))->first();
+        $this->selectedExecutionUuid = $executionUuid;
         $this->executionModalOpen = true;
     }
 
@@ -102,6 +104,11 @@ class BackupExecutions extends Component
                 $streamUrl = route('download.backup', $execution->id);
             } else {
                 $execution = ScheduledVolumeBackupExecution::query()->with('scheduledVolumeBackup')->findOrFail($row->id);
+                if ($execution->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
+                    $this->dispatch('error', 'Backup archive not found.');
+
+                    return;
+                }
                 $server = $execution->scheduledVolumeBackup->server();
                 $streamUrl = route('download.volume-backup', $execution->id);
             }
@@ -112,10 +119,36 @@ class BackupExecutions extends Component
         }
     }
 
+    public function retryDelivery(string $executionUuid): void
+    {
+        $this->authorize('manageBackups', $this->service);
+
+        $row = $this->executionQuery($executionUuid)->first();
+        abort_unless($row?->type === 'storage', 404);
+        $execution = ScheduledVolumeBackupExecution::query()
+            ->with(['scheduledVolumeBackup', 's3Replicas.s3'])
+            ->findOrFail($row->id);
+        if (! $execution->canRetryDelivery()) {
+            $this->dispatch('error', 'No failed deliveries can be retried for this backup execution.');
+
+            return;
+        }
+
+        VolumeBackupJob::dispatch($execution->scheduledVolumeBackup, null, $execution->id);
+        auditLog('ui.volume_backup.delivery_retried', [
+            'team_id' => $this->service->team()?->id,
+            'resource_type' => 'service',
+            'resource_uuid' => $this->service->uuid,
+            'backup_uuid' => $execution->scheduledVolumeBackup->uuid,
+            'execution_uuid' => $execution->uuid,
+        ]);
+        $this->dispatch('success', 'Backup delivery retry queued.');
+    }
+
     public function closeExecutionModal(): void
     {
         $this->executionModalOpen = false;
-        $this->selectedExecution = null;
+        $this->selectedExecutionUuid = null;
     }
 
     public function render(): View
@@ -127,9 +160,15 @@ class BackupExecutions extends Component
             $executions = $this->executionQuery()->paginate($this->perPage, pageName: 'executionsPage');
         }
         $executions->setCollection($this->formatExecutions($executions->getCollection()));
+        $selectedExecution = null;
+        if ($this->selectedExecutionUuid !== null) {
+            $selectedExecution = $executions->getCollection()->firstWhere('uuid', $this->selectedExecutionUuid)
+                ?? $this->formatExecutions($this->executionQuery($this->selectedExecutionUuid)->get())->first();
+        }
 
         return view('livewire.project.service.backup-executions', [
             'executions' => $executions,
+            'selectedExecution' => $selectedExecution,
             's3Downloads' => $this->s3BackupDownloadsEnabled(),
         ]);
     }
@@ -183,15 +222,20 @@ class BackupExecutions extends Component
             ->whereIn('id', $rows->where('type', 'database')->pluck('id'))
             ->get()->keyBy('id');
         $volumeExecutions = ScheduledVolumeBackupExecution::query()
-            ->with(['scheduledVolumeBackup.backupable.resource', 's3Replicas.s3'])
+            ->with(['scheduledVolumeBackup.backupable.resource', 's3Replicas.s3', 'archiveBase.s3Replicas'])
             ->whereIn('id', $rows->where('type', 'storage')->pluck('id'))
             ->get()->keyBy('id');
 
+        $destinationIds = $volumeExecutions->filter(fn ($execution) => $execution->archive_streamed || $execution->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL)
+            ->loadMissing(['scheduledVolumeBackup.s3Storages:id', 'scheduledVolumeBackup.s3:id'])
+            ->pluck('scheduledVolumeBackup', 'scheduled_volume_backup_id')
+            ->map(fn (ScheduledVolumeBackup $backup) => $backup->snapshotDestinationIds());
         $serviceTeamId = $this->service->team()?->id;
 
-        return $rows->map(function (object $row) use ($databaseExecutions, $volumeExecutions, $serviceTeamId): array {
+        return $rows->map(function (object $row) use ($databaseExecutions, $volumeExecutions, $serviceTeamId, $destinationIds): array {
             $isDatabase = $row->type === 'database';
             $execution = $isDatabase ? $databaseExecutions->get($row->id) : $volumeExecutions->get($row->id);
+            $incremental = ! $isDatabase && $execution->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL;
             $schedule = $isDatabase ? $execution->scheduledDatabaseBackup : $execution->scheduledVolumeBackup;
             $s3Storages = $execution->s3Replicas
                 ->map(fn ($replica) => $replica->s3?->team_id === $serviceTeamId
@@ -207,11 +251,28 @@ class BackupExecutions extends Component
                 'schedule' => $schedule->frequency,
                 's3_tooltip' => $s3Storages === '' ? null : 'S3 storage: '.$s3Storages,
                 'status' => $execution->status,
+                'status_label' => $isDatabase ? str($execution->status)->headline()->toString() : $execution->statusLabel(),
+                'incremental' => $incremental,
+                'can_retry_delivery' => ! $isDatabase && $execution->canRetryDelivery($destinationIds[$schedule->id] ?? []),
+                'snapshot_id' => $incremental ? $execution->snapshot_id : null,
+                'repository_path' => $incremental ? $execution->repository_path : null,
+                'local_snapshot' => $incremental && $execution->local_repository,
+                'local_status' => $incremental ? $execution->localSnapshotStatus() : null,
+                'destinations' => $incremental ? $execution->s3Replicas->map(fn ($replica): array => [
+                    'id' => $replica->id,
+                    'name' => $replica->s3?->team_id === $serviceTeamId ? $replica->s3->name : 'Unavailable',
+                    'status' => $execution->replicaStatus($replica),
+                    'snapshot_id' => $replica->snapshot_id,
+                ])->all() : [],
                 'started_at' => $execution->created_at,
                 'finished_at' => $execution->finished_at ?? $execution->updated_at,
                 'size' => $execution->size,
                 'message' => $execution->message,
                 'filename' => $execution->filename,
+                'requires_archive_base' => ! $isDatabase && $execution->archive_base_id !== null,
+                'archive_base_uuid' => ! $isDatabase && $execution->archiveBase?->isDownloadable()
+                    ? $execution->archiveBase->uuid
+                    : null,
                 'download_url' => $execution->status === 'success' && $execution->isDownloadable()
                     ? route($isDatabase ? 'download.backup' : 'download.volume-backup', $execution->id)
                     : null,

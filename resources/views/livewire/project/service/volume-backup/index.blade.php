@@ -9,7 +9,7 @@
         'name' => strtolower($backup->targetName()),
         'type' => strtolower($backup->targetType()),
         'frequency' => strtolower($backup->frequency),
-        'status' => match ($backup->latestExecution?->status) {
+        'status' => $backup->latestExecution?->source_incomplete ? 'partial source' : match ($backup->latestExecution?->status) {
             'running' => 'in progress',
             'success' => 'success',
             'failed' => 'failed',
@@ -310,13 +310,13 @@
                             $volumeS3s = ($backup->s3Storages->isNotEmpty() ? $backup->s3Storages : collect([$backup->s3])->filter())->where('team_id', $serviceTeamId);
                             $volumeS3Tooltip = ! $backup->save_s3 ? 'S3 storage: Not configured' : ($volumeS3s->isNotEmpty() ? 'S3 storage: '.$volumeS3s->map(fn ($s3) => $s3->name.' ('.($s3->isS3() ? 'bucket: '.$s3->bucket : $s3->type->label()).')')->join(', ') : 'S3 storage: Unavailable');
                             $status = $latestExecution?->status;
-                            $statusLabel = match ($status) {
+                            $statusLabel = $latestExecution?->source_incomplete ? 'Partial source' : match ($status) {
                                 'running' => 'In progress',
                                 'success' => 'Success',
                                 'failed' => 'Failed',
                                 default => $backup->enabled ? 'Waiting' : 'Disabled',
                             };
-                            $statusType = match ($status) {
+                            $statusType = $latestExecution?->source_incomplete ? 'warning' : match ($status) {
                                 'running' => 'warning',
                                 'success' => 'success',
                                 'failed' => 'error',

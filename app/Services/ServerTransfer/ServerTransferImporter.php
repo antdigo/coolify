@@ -2635,20 +2635,48 @@ class ServerTransferImporter
                 $uuid = new_public_id();
             }
 
+            // Bundles carry stored settings. Older exports wrote "once" even for full archives.
+            if (($backupPayload['backup_mode'] ?? null) === ScheduledVolumeBackup::MODE_FULL) {
+                $backupPayload['full_backup_frequency'] = 'every_run';
+            }
+            $format = ScheduledVolumeBackup::formatSettings($backupPayload);
+            $mode = $format['backup_mode'];
             $s3Ids = $this->importedBackupS3StorageIds($backupPayload);
+            if ($mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
+                $s3Ids = S3Storage::query()->whereIn('id', $s3Ids)->get()
+                    ->filter(fn (S3Storage $storage) => $storage->supportsIncrementalVolumeBackup())
+                    ->sortBy(fn (S3Storage $storage) => array_search($storage->id, $s3Ids, true))
+                    ->pluck('id')->all();
+            }
             $s3Id = $s3Ids[0] ?? null;
-            $this->warnAboutMissingS3Storage($backupPayload, $s3Id, 'volume '.($volume->name ?? $volume->mount_path));
+            $backupOf = 'volume '.($volume->name ?? $volume->mount_path);
+
+            $saveS3 = (bool) data_get($backupPayload, 'save_s3');
+            $enabled = (bool) data_get($backupPayload, 'enabled', true);
+            $disableLocalBackup = (bool) data_get($backupPayload, 'disable_local_backup', false);
+            if ($mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
+                // Older incremental bundles always kept remote snapshots only.
+                $disableLocalBackup = $saveS3 && ($disableLocalBackup || ! array_key_exists('full_backup_frequency', $backupPayload));
+            }
+            if ($mode === ScheduledVolumeBackup::MODE_INCREMENTAL && $disableLocalBackup && $s3Id === null) {
+                $enabled = false;
+                $this->importWarnings[] = "Backup of {$backupOf}: the remote-only schedule is paused until a destination is selected.";
+            } else {
+                $saveS3 = $saveS3 && $s3Id !== null;
+                $this->warnAboutMissingS3Storage($backupPayload, $s3Id, $backupOf);
+            }
 
             $importedBackup = ScheduledVolumeBackup::create([
                 'uuid' => $uuid,
                 'backupable_type' => $volume->getMorphClass(),
                 'backupable_id' => $volume->id,
+                ...$format,
                 'team_id' => $teamId,
                 's3_storage_id' => $s3Id,
                 'frequency' => data_get($backupPayload, 'frequency'),
-                'enabled' => (bool) data_get($backupPayload, 'enabled', true),
-                'save_s3' => (bool) data_get($backupPayload, 'save_s3', false) && $s3Id !== null,
-                'disable_local_backup' => (bool) data_get($backupPayload, 'disable_local_backup', false),
+                'enabled' => $enabled,
+                'save_s3' => $saveS3,
+                'disable_local_backup' => $disableLocalBackup,
                 'stop_during_backup' => (bool) data_get($backupPayload, 'stop_during_backup', false),
                 'retention_amount_locally' => data_get($backupPayload, 'retention_amount_locally'),
                 'retention_days_locally' => data_get($backupPayload, 'retention_days_locally'),

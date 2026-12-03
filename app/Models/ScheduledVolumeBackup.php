@@ -15,11 +15,21 @@ class ScheduledVolumeBackup extends BaseModel
 {
     use HasS3Destinations;
 
+    public const string MODE_FULL = 'full';
+
+    public const string MODE_INCREMENTAL = 'incremental';
+
+    public const array FULL_BACKUP_FREQUENCIES = ['every_run', 'once', 'weekly', 'monthly'];
+
+    public const string MISSING_REMOTE_DESTINATION = 'Select a remote backup destination or explicitly switch to local backups.';
+
     public const int DEFAULT_TIMEOUT = 36000;
 
     protected $fillable = [
         'uuid',
         'backupable_type',
+        'backup_mode',
+        'full_backup_frequency',
         'backupable_id',
         'team_id',
         's3_storage_id',
@@ -37,6 +47,24 @@ class ScheduledVolumeBackup extends BaseModel
         'timeout',
         'missing_backup_notification_days',
     ];
+
+    /** On input the cadence selects the format. Older clients only send backup_mode. */
+    public static function formatSettings(array $settings): array
+    {
+        $period = $settings['full_backup_frequency']
+            ?? (($settings['backup_mode'] ?? null) === self::MODE_INCREMENTAL ? 'once' : 'every_run');
+
+        return [
+            'backup_mode' => $period === 'every_run' ? self::MODE_FULL : self::MODE_INCREMENTAL,
+            'full_backup_frequency' => $period,
+        ];
+    }
+
+    /** Existing archive schedules can have the database default of "once". */
+    public function fullBackupFrequency(): string
+    {
+        return $this->backup_mode === self::MODE_INCREMENTAL ? $this->full_backup_frequency : 'every_run';
+    }
 
     protected function casts(): array
     {
@@ -132,6 +160,22 @@ class ScheduledVolumeBackup extends BaseModel
         return $this->belongsToMany(S3Storage::class, 'scheduled_volume_backup_s3_storage')->withTimestamps();
     }
 
+    public function isRemoteOnlySnapshot(): bool
+    {
+        return $this->backup_mode === self::MODE_INCREMENTAL && $this->save_s3 && $this->disable_local_backup;
+    }
+
+    public function missingRemoteDestination(): bool
+    {
+        return $this->isRemoteOnlySnapshot() && $this->s3_storage_id === null && ! $this->s3Storages()->exists();
+    }
+
+    /** @return list<int> */
+    public function snapshotDestinationIds(): array
+    {
+        return $this->save_s3 ? $this->selectedS3Storages()->pluck('id')->all() : [];
+    }
+
     public function executions(): HasMany
     {
         return $this->hasMany(ScheduledVolumeBackupExecution::class)->latest();
@@ -184,6 +228,25 @@ class ScheduledVolumeBackup extends BaseModel
             $this->backupable instanceof LocalPersistentVolume => $this->backupable->name,
             default => 'Unknown storage',
         };
+    }
+
+    public function resticPassword(): string
+    {
+        $secret = config('constants.coolify.restic_backup_password');
+        if ($secret !== null && $secret !== '') {
+            if (! is_string($secret) || strlen($secret) < 32) {
+                throw new \RuntimeException('RESTIC_BACKUP_PASSWORD must be at least 32 characters.');
+            }
+
+            return hash_hmac('sha256', $this->uuid, $secret);
+        }
+
+        $key = config('app.key');
+        if (! is_string($key) || strlen($key) < 32 || blank($this->uuid)) {
+            throw new \RuntimeException('A valid APP_KEY and backup schedule UUID are required for incremental backups.');
+        }
+
+        return hash_hmac('sha256', 'coolify:volume-backup:'.$this->uuid, $key);
     }
 
     public function sourcePath(): string

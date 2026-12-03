@@ -9,7 +9,7 @@
         'name' => strtolower($backup->targetName()),
         'type' => strtolower($backup->targetType()),
         'frequency' => strtolower($backup->frequency),
-        'status' => match ($backup->latestExecution?->status) {
+        'status' => $backup->latestExecution?->source_incomplete ? 'partial source' : match ($backup->latestExecution?->status) {
             'running' => 'in progress',
             'success' => 'success',
             'failed' => 'failed',
@@ -175,13 +175,13 @@
                                 $latestExecution = $backup->latestExecution;
                                 $s3StorageNames = ($backup->s3Storages->isNotEmpty() ? $backup->s3Storages : collect([$backup->s3])->filter())->pluck('name');
                                 $status = $latestExecution?->status;
-                                $statusLabel = match ($status) {
+                                $statusLabel = $latestExecution?->source_incomplete ? 'Partial source' : match ($status) {
                                     'running' => 'In progress',
                                     'success' => 'Success',
                                     'failed' => 'Failed',
                                     default => $backup->enabled ? 'Waiting' : 'Disabled',
                                 };
-                                $statusType = match ($status) {
+                                $statusType = $latestExecution?->source_incomplete ? 'warning' : match ($status) {
                                     'running' => 'warning',
                                     'success' => 'success',
                                     'failed' => 'error',

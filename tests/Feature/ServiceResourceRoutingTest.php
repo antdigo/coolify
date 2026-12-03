@@ -7,6 +7,7 @@ use App\Livewire\Project\Service\BackupExecutions;
 use App\Livewire\Project\Service\Heading;
 use App\Livewire\Project\Service\ImportBackup as ServiceImportBackup;
 use App\Livewire\Project\Service\VolumeBackup\Index as ServiceVolumeBackupIndex;
+use App\Livewire\Project\Shared\Storages\VolumeBackups;
 use App\Models\Environment;
 use App\Models\InstanceSettings;
 use App\Models\LocalPersistentVolume;
@@ -26,6 +27,7 @@ use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Once;
 use Livewire\Livewire;
@@ -254,6 +256,12 @@ test('service storage backups can be queued from the Livewire component', functi
         'frequency' => 'daily',
     ]);
 
+    $backup->update(['backup_mode' => 'incremental', 'save_s3' => true, 'disable_local_backup' => true]);
+    Livewire::test(ServiceVolumeBackupIndex::class, ['service' => $this->ownService])
+        ->call('backupNow', 'storage', $backup->uuid)->assertDispatched('error');
+    Queue::assertNotPushed(VolumeBackupJob::class);
+
+    $backup->update(['save_s3' => false, 'disable_local_backup' => false]);
     Livewire::test(ServiceVolumeBackupIndex::class, ['service' => $this->ownService])
         ->call('backupNow', 'storage', $backup->uuid)
         ->assertDispatched('success', 'Backup queued.');
@@ -477,7 +485,7 @@ test('service execution history paginates both backup types without truncating o
         ->assertSeeHtml('aria-label="Next page"');
 
     $component->call('openExecution', $volumeExecution->uuid)
-        ->assertSet('selectedExecution.uuid', $volumeExecution->uuid)
+        ->assertSet('selectedExecutionUuid', $volumeExecution->uuid)
         ->call('closeExecutionModal');
     $component->call('nextPage', 'executionsPage')
         ->assertViewHas('executions', fn ($executions) => $executions->currentPage() === 2 && $executions->first()['uuid'] === $databaseExecutions[9]->uuid);
@@ -485,7 +493,7 @@ test('service execution history paginates both backup types without truncating o
         ->assertViewHas('executions', fn ($executions) => $executions->count() === 6 && $executions->last()['uuid'] === $databaseExecutions->last()->uuid)
         ->call('openExecution', $databaseExecutions->last()->uuid)
         ->assertSet('executionModalOpen', true)
-        ->assertSet('selectedExecution.uuid', $databaseExecutions->last()->uuid);
+        ->assertSet('selectedExecutionUuid', $databaseExecutions->last()->uuid);
     $component->set('perPage', 25)
         ->assertViewHas('executions', fn ($executions) => $executions->currentPage() === 1 && $executions->count() === 25);
     $component->call('setPage', 999, 'executionsPage')
@@ -598,3 +606,124 @@ test('execution tooltips show the S3 storage of each run and no icon for local-o
     expect(substr_count($html, 'data-tooltip="S3 storage: Unavailable"'))->toBe(2)
         ->and($html)->not->toContain('Cloudflare R2');
 });
+
+test('service execution details show the repository and each incremental snapshot', function () {
+    $storage = S3Storage::create(['key' => 'key', 'secret' => 'secret', 'region' => 'us-east-1', 'endpoint' => 'https://s3.example.com', 'team_id' => $this->teamA->id, 'name' => 'Snapshot replica', 'bucket' => 'replica']);
+    $volume = $this->ownServiceDatabase->persistentStorages()->create(['name' => 'snapshot-data', 'mount_path' => '/data']);
+    $backup = $volume->scheduledBackups()->create(['team_id' => $this->teamA->id, 'frequency' => 'daily']);
+    $execution = $backup->executions()->create([
+        'backup_mode' => 'incremental',
+        'status' => 'success',
+        'snapshot_id' => str_repeat('c', 64),
+        'repository_path' => 'volume-backups/service-repository/2022-W01',
+        'local_repository' => true,
+        'local_storage_deleted' => false,
+        'size' => 1024,
+    ]);
+    $execution->forceFill(['created_at' => '2022-01-03 12:00:00'])->save();
+    $execution->s3Replicas()->create(['s3_storage_id' => $storage->id, 's3_uploaded' => true, 'snapshot_id' => str_repeat('d', 64)]);
+
+    $component = Livewire::test(BackupExecutions::class, ['service' => $this->ownService])
+        ->call('openExecution', $execution->uuid)
+        ->assertDontSee('Download backup');
+
+    expect($component->html())->toContain(str_repeat('c', 64), 'volume-backups/service-repository/2022-W01', 'Snapshot replica', 'Local repository', 'Delivered', str_repeat('d', 64));
+
+    Livewire::test(VolumeBackups::class, ['storage' => $volume, 'resource' => $this->ownService, 'section' => 'executions'])
+        ->assertSee('Snapshot replica Delivered')
+        ->assertSee(str_repeat('d', 64));
+});
+
+test('both histories link a differential archive to its full backup', function () {
+    $volume = $this->ownServiceDatabase->persistentStorages()->create(['name' => 'archive-data', 'mount_path' => '/data']);
+    $backup = $volume->scheduledBackups()->create(['team_id' => $this->teamA->id, 'frequency' => 'daily']);
+    $base = $backup->executions()->create([
+        'archive_period' => 'weekly-2026-W49',
+        'status' => 'success', 'filename' => '/data/coolify/backups/base.tar.gz',
+    ]);
+    $delta = $backup->executions()->create([
+        'archive_period' => $base->archive_period,
+        'archive_base_id' => $base->id,
+        'status' => 'success', 'filename' => '/data/coolify/backups/delta.tar.gz',
+    ]);
+
+    Livewire::test(BackupExecutions::class, ['service' => $this->ownService])->call('openExecution', $delta->uuid)
+        ->assertSee('Differential archive')->assertSee('Download full archive')
+        ->assertSee(route('download.volume-backup', $base->id));
+    Livewire::test(VolumeBackups::class, ['storage' => $volume, 'resource' => $this->ownService, 'section' => 'executions'])
+        ->assertSee('Differential archive')->assertSee('Download full archive');
+});
+
+test('both histories show the same current snapshot availability', function (bool $partial, ?bool $uploaded, bool $deleted, string $label) {
+    $storage = S3Storage::create(['key' => 'key', 'secret' => 'secret', 'region' => 'auto', 'bucket' => 'backups', 'team_id' => $this->teamA->id, 'name' => 'Snapshot target']);
+    $volume = $this->ownServiceDatabase->persistentStorages()->create(['name' => 'data', 'mount_path' => '/data']);
+    $backup = $volume->scheduledBackups()->create(['team_id' => $this->teamA->id, 'frequency' => 'daily']);
+    $execution = $backup->executions()->create([
+        'backup_mode' => 'incremental', 'status' => $partial ? 'failed' : 'success',
+        's3_storage_id' => $storage->id, 'snapshot_id' => str_repeat('a', 64), 'source_incomplete' => $partial,
+    ]);
+    $execution->s3Replicas()->create(['s3_storage_id' => $storage->id, 's3_uploaded' => $uploaded, 's3_storage_deleted' => $deleted]);
+
+    Livewire::test(BackupExecutions::class, ['service' => $this->ownService])->call('openExecution', $execution->uuid)
+        ->assertSee("Snapshot target $label");
+    Livewire::test(VolumeBackups::class, ['storage' => $volume, 'resource' => $this->ownService, 'section' => 'executions'])
+        ->assertSee("Snapshot target $label");
+})->with([
+    'delivered' => [false, true, false, 'Delivered'],
+    'partial' => [true, false, false, 'Partial'],
+    'failed' => [false, false, false, 'Failed'],
+    'never delivered' => [false, null, false, 'Not uploaded'],
+    'deleted' => [false, true, true, 'Deleted'],
+]);
+
+test('snapshot history loads destinations once and rechecks them before retry', function (bool $service) {
+    Queue::fake();
+    $storage = S3Storage::create(['key' => 'key', 'secret' => 'secret', 'region' => 'auto', 'bucket' => 'backups', 'team_id' => $this->teamA->id, 'name' => 'Snapshot target']);
+    $volume = $this->ownServiceDatabase->persistentStorages()->create(['name' => 'data', 'mount_path' => '/data']);
+    $backup = $volume->scheduledBackups()->create(['team_id' => $this->teamA->id, 'frequency' => 'daily', 'save_s3' => true]);
+    $backup->syncS3Storages([$storage->id]);
+    $create = function () use ($backup, $storage) {
+        $execution = $backup->executions()->create([
+            'backup_mode' => 'incremental', 'status' => 'success', 'snapshot_id' => str_repeat('a', 64),
+            'local_repository' => true, 'local_storage_deleted' => false, 's3_uploaded' => false,
+        ]);
+        $execution->s3Replicas()->create(['s3_storage_id' => $storage->id, 's3_uploaded' => false]);
+
+        return $execution;
+    };
+    $execution = $create();
+    $component = $service
+        ? Livewire::test(BackupExecutions::class, ['service' => $this->ownService])
+        : Livewire::test(VolumeBackups::class, ['storage' => $volume, 'resource' => $this->ownService, 'section' => 'executions']);
+    $component->set('perPage', 20);
+    $measure = function (int $rows) use ($component): int {
+        DB::enableQueryLog();
+        DB::flushQueryLog();
+        $component->call('$refresh')->assertViewHas('executions', fn ($page) => $page->count() === $rows);
+        $count = collect(DB::getQueryLog())->filter(fn ($query) => preg_match('/from "(scheduled_volume_backups|s3_storages)"/i', $query['query']))->count();
+        DB::disableQueryLog();
+
+        return $count;
+    };
+    $single = $measure(1);
+    for ($i = 1; $i < 20; $i++) {
+        $create();
+    }
+    expect($single)->toBeGreaterThan(0)->and($measure(20))->toBe($single);
+
+    if ($service) {
+        $component->call('openExecution', $execution->uuid);
+    }
+    $component->assertSee('Retry delivery');
+    $backup->syncS3Storages([]);
+    $id = $service ? $execution->uuid : $execution->id;
+    $component->call('retryDelivery', $id)->assertDispatched('error')->assertDontSee('Retry delivery');
+    Queue::assertNotPushed(VolumeBackupJob::class);
+
+    $backup->syncS3Storages([$storage->id]);
+    $reader = User::factory()->create();
+    $reader->teams()->attach($this->teamA, ['role' => 'member']);
+    $this->actingAs($reader);
+    $component->call('retryDelivery', $id)->assertForbidden();
+    Queue::assertNotPushed(VolumeBackupJob::class);
+})->with(['volume' => false, 'service' => true]);

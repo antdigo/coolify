@@ -13,6 +13,7 @@ use App\Support\SftpFilesystemAdapter;
 use App\Support\WebdavFilesystemAdapter;
 use App\Traits\Auditable;
 use App\Traits\HasSafeStringAttribute;
+use Aws\Exception\AwsException;
 use GuzzleHttp\Client;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Casts\Attribute;
@@ -184,7 +185,9 @@ class S3Storage extends BaseModel
                     ->each(function (ScheduledDatabaseBackup|ScheduledVolumeBackup $backup): void {
                         $backup->syncS3Storages($backup->s3Storages()->whereKeyNot($this->id)->pluck('s3_storages.id')->all());
                         if ($backup->s3_storage_id === null && $backup->save_s3) {
-                            $backup->update(['save_s3' => false]);
+                            $backup->update($backup instanceof ScheduledVolumeBackup && $backup->isRemoteOnlySnapshot()
+                                ? ['enabled' => false]
+                                : ['save_s3' => false]);
                         }
                     });
             }
@@ -200,6 +203,9 @@ class S3Storage extends BaseModel
                         $replica->execution?->refreshS3Summary();
                     });
             }
+
+            VolumeBackupS3Replica::query()->where('s3_storage_id', $this->id)
+                ->where('prune_pending', true)->update(['prune_pending' => false]);
 
             ScheduledVolumeBackupExecution::query()
                 ->where('s3_cleanup_pending', true)
@@ -241,6 +247,20 @@ class S3Storage extends BaseModel
     public function isS3(): bool
     {
         return $this->storageType() === BackupStorageType::S3;
+    }
+
+    public function supportsIncrementalVolumeBackup(): bool
+    {
+        if ($this->is_usable) {
+            return true;
+        }
+
+        // S3 credentials scoped to a backup prefix can work even when the bucket-root test fails.
+        $endpoint = parse_url(rtrim((string) $this->endpoint, '/'));
+
+        return $this->isS3() && ! $this->skip_tls_verification && is_array($endpoint)
+            && in_array($endpoint['scheme'] ?? null, ['http', 'https'], true) && isset($endpoint['host'])
+            && ! array_intersect(['path', 'user', 'pass', 'query', 'fragment'], array_keys($endpoint));
     }
 
     /**
@@ -362,6 +382,29 @@ class S3Storage extends BaseModel
         return (int) (parse_url((string) $this->endpoint, PHP_URL_PORT) ?: $this->storageType()->defaultPort());
     }
 
+    public function sharesBackupLocationWith(self $other): bool
+    {
+        return $this->backupLocation() === $other->backupLocation();
+    }
+
+    private function backupLocation(): array
+    {
+        $parts = parse_url((string) $this->endpoint) ?: [];
+        $scheme = strtolower($parts['scheme'] ?? '');
+        $type = $this->storageType();
+        $port = $parts['port'] ?? match ($scheme) {
+            'http' => 80,
+            'https' => 443,
+            default => $type->defaultPort(),
+        };
+        $path = in_array($type, [BackupStorageType::Sftp, BackupStorageType::Ftps], true)
+            ? $this->basePath()
+            : rtrim($parts['path'] ?? '', '/');
+
+        return [$type, $scheme, strtolower($parts['host'] ?? ''), $port, $path, $parts['query'] ?? '',
+            $this->isS3() ? $this->bucket : $this->key];
+    }
+
     /**
      * The path of a backup file in the storage, as rclone reads it. The file keeps its full local path, as the S3 object
      * key does, below the base path (SFTP, FTPS) or the base URL (WebDAV).
@@ -378,6 +421,16 @@ class S3Storage extends BaseModel
      * The rclone config of this storage. The server gets it through stdin, so the password is never on a command line.
      */
     public function rcloneConfig(): string
+    {
+        $lines = ['['.self::RCLONE_REMOTE.']'];
+        foreach ($this->rcloneConfigOptions() as $name => $value) {
+            $lines[] = "{$name} = {$value}";
+        }
+
+        return implode("\n", $lines)."\n";
+    }
+
+    public function rcloneConfigOptions(): array
     {
         $host = trim((string) parse_url((string) $this->endpoint, PHP_URL_HOST), '[]');
         $options = match ($this->storageType()) {
@@ -396,15 +449,13 @@ class S3Storage extends BaseModel
             $options['pass'] = self::rcloneObscure((string) $this->secret);
         }
 
-        $lines = ['['.self::RCLONE_REMOTE.']'];
         foreach ($options as $name => $value) {
-            if (preg_match('/[\x00-\x1f\x7f]/', (string) $value)) {
+            if (self::hasControlCharacters((string) $value)) {
                 throw new \RuntimeException("The storage {$name} must not contain control characters.");
             }
-            $lines[] = "{$name} = {$value}";
         }
 
-        return implode("\n", $lines)."\n";
+        return $options;
     }
 
     /**
@@ -532,7 +583,7 @@ class S3Storage extends BaseModel
      *                                  key then saves the presented key. Background tests refuse such a storage, so a
      *                                  reset or changed key is never trusted without the admin.
      */
-    public function testConnection(bool $shouldSave = false, bool $acceptNewHostKey = false)
+    public function testConnection(bool $shouldSave = false, bool $acceptNewHostKey = false, ?string $backupPrefix = null)
     {
         try {
             if ($this->isS3()) {
@@ -554,7 +605,7 @@ class S3Storage extends BaseModel
                     throw new \RuntimeException('S3 bucket name is not allowed: '.$validator->errors()->first('bucket'));
                 }
 
-                $this->listFilesWithAddressingStyleFallback();
+                $this->probeBackupPrefix(trim($backupPrefix ?? backup_dir(), '/').'/');
             } else {
                 $validator = Validator::make(
                     $this->only(['endpoint', 'key', 'secret', 'private_key_id']),
@@ -581,6 +632,10 @@ class S3Storage extends BaseModel
             $this->is_usable = true;
         } catch (\Throwable $e) {
             $exception = $this->toUserFriendlyConnectionException($e);
+            // A scoped failure can be specific to the volume's permissions.
+            if ($backupPrefix !== null && $this->isS3()) {
+                throw $exception;
+            }
             $this->is_usable = false;
             if ($this->unusable_email_sent === false && is_transactional_emails_enabled()) {
                 try {
@@ -663,6 +718,41 @@ class S3Storage extends BaseModel
             )),
             BackupStorageType::Webdav => $this->webdavFilesystem(),
         };
+    }
+
+    public function supportsVolumeArchiveStreaming(): bool
+    {
+        return $this->isS3() && ! $this->usesCurlTransfer();
+    }
+
+    public function backupObjectSize(string $path): ?int
+    {
+        $disk = $this->filesystem();
+        if (! $this->isS3()) {
+            return $disk->fileExists($path) ? $disk->size($path) : null;
+        }
+
+        $key = ltrim($path, '/');
+        $client = $disk->getClient();
+        try {
+            $objects = $client->listObjectsV2(['Bucket' => $this->bucket, 'Prefix' => $key, 'MaxKeys' => 1]);
+            $object = $objects['Contents'][0] ?? [];
+
+            return ($object['Key'] ?? null) === $key ? (int) $object['Size'] : null;
+        } catch (AwsException $listFailure) {
+            if ($listFailure->getStatusCode() !== 403) {
+                throw $listFailure;
+            }
+
+            try {
+                return (int) $client->headObject(['Bucket' => $this->bucket, 'Key' => $key])['ContentLength'];
+            } catch (AwsException $readFailure) {
+                if ($readFailure->getStatusCode() === 404) {
+                    return null;
+                }
+                throw $readFailure;
+            }
+        }
     }
 
     /**
@@ -817,13 +907,19 @@ class S3Storage extends BaseModel
     }
 
     /**
-     * Tests the connection with ListObjectsV2. When the provider rejects path-style URLs, it tests again with
-     * virtual-hosted-style URLs and keeps that style when it works.
+     * Tests ListObjectsV2 under the backup prefix. When the provider rejects path-style URLs, it tests again
+     * with virtual-hosted-style URLs and keeps that style when it works.
      */
-    private function listFilesWithAddressingStyleFallback(): void
+    private function probeBackupPrefix(string $prefix): void
     {
+        $probe = fn () => $this->filesystem()->getClient()->listObjectsV2([
+            'Bucket' => $this->bucket,
+            'Prefix' => $prefix,
+            'Delimiter' => '/',
+            'MaxKeys' => 1,
+        ]);
         try {
-            $this->filesystem()->files();
+            $probe();
         } catch (\Throwable $exception) {
             if (! $this->usesPathStyleEndpoint() || ! self::isPathStyleRejection($exception)) {
                 throw $exception;
@@ -831,7 +927,7 @@ class S3Storage extends BaseModel
 
             $this->use_path_style_endpoint = false;
             try {
-                $this->filesystem()->files();
+                $probe();
             } catch (\Throwable) {
                 $this->use_path_style_endpoint = true;
 
@@ -849,6 +945,22 @@ class S3Storage extends BaseModel
         }
 
         return false;
+    }
+
+    public function minioStreamChecksumOption(): string
+    {
+        try {
+            $lock = $this->filesystem()->getClient()->getObjectLockConfiguration([
+                'Bucket' => $this->bucket,
+                '@http' => ['timeout' => 5, 'connect_timeout' => 5],
+                '@retries' => 0,
+            ]);
+
+            return ($lock['ObjectLockConfiguration']['ObjectLockEnabled'] ?? null) === 'Enabled' ? self::MINIO_CLIENT_CHECKSUM_OPTION : '';
+        } catch (AwsException $exception) {
+            // Prefix-scoped keys may be allowed to upload, including to a bucket with default retention.
+            return $exception->getStatusCode() === 403 ? self::MINIO_CLIENT_CHECKSUM_OPTION : '';
+        }
     }
 
     /**

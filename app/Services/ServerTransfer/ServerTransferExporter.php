@@ -1864,6 +1864,8 @@ class ServerTransferExporter
                         'uuid' => $backup->uuid,
                         'backupable_kind' => $kind,
                         'backupable_uuid' => $storage->uuid,
+                        'backup_mode' => $backup->backup_mode,
+                        'full_backup_frequency' => $backup->fullBackupFrequency(),
                         'frequency' => $backup->frequency,
                         'enabled' => (bool) $backup->enabled,
                         'save_s3' => (bool) $backup->save_s3,

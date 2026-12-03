@@ -1,5 +1,7 @@
 <?php
 
+use App\Actions\Shared\PruneVolumeBackups;
+use App\Jobs\VolumeBackupJob;
 use App\Livewire\Project\Database\BackupEdit;
 use App\Livewire\Project\Database\BackupExecutions;
 use App\Livewire\Project\Shared\Storages\VolumeBackups;
@@ -21,6 +23,7 @@ use App\Models\StandalonePostgresql;
 use App\Models\Team;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Bus;
 use Livewire\Livewire;
 
 uses(RefreshDatabase::class);
@@ -309,7 +312,7 @@ it('keeps a selected destination that is unusable for a while when other setting
         ->assertHasNoErrors();
     Livewire::test(VolumeBackups::class, ['storage' => $this->volume, 'resource' => $this->application])
         ->assertSee('Second S3 (unavailable)')
-        ->set('stopDuringBackup', true)
+        ->set('keepContainersRunning', false)
         ->call('save')
         ->assertHasNoErrors();
 
@@ -318,3 +321,164 @@ it('keeps a selected destination that is unusable for a while when other setting
         ->and($volumeBackup->s3Storages()->pluck('s3_storages.id')->sort()->values()->all())
         ->toBe([$this->firstStorage->id, $this->secondStorage->id]);
 });
+
+it('can save local and remote incremental schedules and switch back to full archives', function () {
+    $params = ['storage' => $this->volume, 'resource' => $this->application];
+    $component = Livewire::test(VolumeBackups::class, $params)
+        ->assertSet('fullBackupFrequency', 'every_run')
+        ->set('fullBackupFrequency', 'monthly')
+        ->call('save')->assertHasNoErrors();
+
+    $backup = $this->volume->scheduledBackups()->sole();
+    expect($backup->backup_mode)->toBe('incremental')
+        ->and($backup->full_backup_frequency)->toBe('monthly')
+        ->and($backup->save_s3)->toBeFalse();
+
+    $component->call('toggleS3')->assertHasNoErrors()
+        ->set('disableLocalBackup', true)
+        ->set('keepContainersRunning', false)->assertHasNoErrors();
+    expect($backup->refresh()->save_s3)->toBeTrue()
+        ->and($backup->disable_local_backup)->toBeTrue();
+
+    Livewire::test(VolumeBackups::class, $params)
+        ->assertSet('keepContainersRunning', false)
+        ->assertSet('fullBackupFrequency', 'monthly')
+        ->call('toggleS3')->assertHasNoErrors()
+        ->set('fullBackupFrequency', 'every_run')
+        ->call('save')->assertHasNoErrors();
+    expect($backup->refresh()->backup_mode)->toBe('full')
+        ->and($backup->save_s3)->toBeFalse()
+        ->and($backup->disable_local_backup)->toBeFalse();
+});
+
+it('shows each incremental snapshot ID and queues delivery retry only for a complete source snapshot', function () {
+    Bus::fake([VolumeBackupJob::class]);
+    $backup = $this->volume->scheduledBackups()->create([
+        'team_id' => $this->team->id,
+        'frequency' => 'daily',
+        'backup_mode' => 'full',
+        'save_s3' => true,
+    ]);
+    $backup->syncS3Storages([$this->firstStorage->id, $this->secondStorage->id]);
+    $execution = $backup->executions()->create([
+        'status' => 'success',
+        'backup_mode' => 'incremental',
+        'snapshot_id' => str_repeat('a', 64),
+        's3_storage_id' => $this->firstStorage->id,
+        'repository_path' => 'volume-backups/stable-repository',
+        's3_uploaded' => false,
+    ]);
+    $primaryReceipt = $execution->s3Replicas()->create(['s3_storage_id' => $this->firstStorage->id, 's3_uploaded' => true, 'snapshot_id' => str_repeat('b', 64)]);
+    $execution->s3Replicas()->create(['s3_storage_id' => $this->secondStorage->id, 's3_uploaded' => false]);
+
+    $component = Livewire::test(VolumeBackups::class, ['storage' => $this->volume, 'resource' => $this->application, 'section' => 'executions'])
+        ->assertSeeInOrder([str_repeat('a', 64), 'volume-backups/stable-repository', 'First S3', str_repeat('b', 64), 'Second S3 Failed'])
+        ->assertDontSee('Download backup')
+        ->assertSee('Delete backup');
+
+    $execution->update(['status' => 'failed', 'source_incomplete' => true]);
+    $component->call('retryDelivery', $execution->id)->assertDispatched('error')->assertSee('Partial source');
+    Bus::assertNotDispatched(VolumeBackupJob::class);
+
+    $component->call('cleanupFailed');
+    expect($execution->fresh())->not->toBeNull();
+
+    $execution->update(['status' => 'success', 'source_incomplete' => false]);
+    $component->call('retryDelivery', $execution->id)->assertDispatched('error');
+    Bus::assertNotDispatched(VolumeBackupJob::class);
+    $primaryReceipt->update(['snapshot_id' => $execution->snapshot_id]);
+    $component->call('retryDelivery', $execution->id)->assertDispatched('success');
+    Bus::assertDispatched(VolumeBackupJob::class, fn ($job) => $job->backup->is($backup) && $job->retryExecutionId === $execution->id);
+
+    Livewire::test(VolumeBackups::class, ['storage' => $this->volume, 'resource' => $this->application, 'section' => 'danger'])
+        ->assertSee('Choose which stored backups to remove.')
+        ->assertSee('Delete schedule')
+        ->assertSee('Delete all local backups');
+});
+
+it('can move incremental backups to a validated WebDAV destination or remove the last destination', function (bool $remoteOnly) {
+    $this->secondStorage->forceFill(['type' => 'webdav'])->save();
+    $backup = $this->volume->scheduledBackups()->create([
+        'team_id' => $this->team->id,
+        'frequency' => 'daily',
+        'backup_mode' => 'incremental',
+        'save_s3' => true,
+        'disable_local_backup' => $remoteOnly,
+        'enabled' => true,
+    ]);
+    $backup->syncS3Storages([$this->firstStorage->id]);
+
+    Livewire::test(StorageResources::class, ['storage' => $this->firstStorage])
+        ->set("selectedVolumeStorages.{$backup->id}", $this->secondStorage->id)
+        ->call('moveVolumeBackup', $backup->id)
+        ->assertDispatched('success');
+
+    expect($backup->fresh()->selectedS3Storages()->pluck('id')->all())->toBe([$this->secondStorage->id]);
+    Livewire::test(StorageResources::class, ['storage' => $this->secondStorage])
+        ->call('disableVolumeS3', $backup->id)
+        ->assertDispatched('success');
+    expect($backup->refresh()->save_s3)->toBe($remoteOnly)
+        ->and($backup->enabled)->toBe(! $remoteOnly)
+        ->and($backup->disable_local_backup)->toBe($remoteOnly);
+})->with([false, true]);
+
+it('requires explicit reconfiguration after deleting the last remote-only snapshot destination', function () {
+    Bus::fake([VolumeBackupJob::class]);
+    $backup = $this->volume->scheduledBackups()->create([
+        'team_id' => $this->team->id, 'frequency' => 'daily', 'enabled' => true,
+        'backup_mode' => 'incremental', 'save_s3' => true, 'disable_local_backup' => true,
+    ]);
+    $backup->syncS3Storages([$this->firstStorage->id]);
+    $this->firstStorage->delete();
+
+    expect($backup->refresh()->enabled)->toBeFalse()
+        ->and($backup->save_s3)->toBeTrue()
+        ->and($backup->disable_local_backup)->toBeTrue();
+    $component = Livewire::test(VolumeBackups::class, ['storage' => $this->volume, 'resource' => $this->application])
+        ->assertSet('s3StorageIds', [])
+        ->set('retentionAmountS3', 3)->call('save')->assertHasNoErrors()
+        ->call('toggleEnabled')->assertHasErrors('s3StorageIds')
+        ->call('backupNow')->assertHasErrors('s3StorageIds');
+    expect($backup->fresh()->enabled)->toBeFalse();
+    Bus::assertNotDispatched(VolumeBackupJob::class);
+
+    $component->set('s3StorageIds', [$this->secondStorage->id])->assertHasNoErrors()
+        ->call('toggleEnabled')->assertHasNoErrors()
+        ->call('backupNow');
+    expect($backup->refresh()->enabled)->toBeTrue()
+        ->and($backup->s3_storage_id)->toBe($this->secondStorage->id)
+        ->and($backup->disable_local_backup)->toBeTrue();
+    Bus::assertDispatched(VolumeBackupJob::class);
+});
+
+it('derives a stable repository password per schedule from the installation key and honors the existing override', function () {
+    $backup = $this->volume->scheduledBackups()->create(['team_id' => $this->team->id, 'frequency' => 'daily']);
+    config(['constants.coolify.restic_backup_password' => null]);
+
+    $password = $backup->resticPassword();
+    expect($backup->fresh()->resticPassword())->toBe($password);
+    $backup->uuid = 'another-schedule';
+    expect($backup->resticPassword())->not->toBe($password);
+
+    $secret = str_repeat('r', 32);
+    config(['constants.coolify.restic_backup_password' => $secret]);
+    expect($backup->resticPassword())->toBe(hash_hmac('sha256', $backup->uuid, $secret));
+});
+
+it('preserves the receipt when removing a stored snapshot fails', function (bool $interrupted) {
+    InstanceSettings::get()->update(['disable_two_step_confirmation' => true]);
+    $backup = $this->volume->scheduledBackups()->create(['team_id' => $this->team->id, 'frequency' => 'daily']);
+    $execution = $backup->executions()->create([
+        'backup_mode' => 'incremental', 'status' => $interrupted ? 'failed' : 'success', 'snapshot_id' => $interrupted ? null : str_repeat('a', 64),
+        'local_prune_pending' => $interrupted, 'repository_path' => 'test/repository',
+        'local_repository' => true, 'local_storage_deleted' => false,
+    ]);
+    $prune = Mockery::mock(PruneVolumeBackups::class);
+    $prune->shouldReceive('handle')->once()->andThrow(new RuntimeException('repository offline'));
+    app()->instance(PruneVolumeBackups::class, $prune);
+
+    Livewire::test(VolumeBackups::class, ['storage' => $this->volume, 'resource' => $this->application])
+        ->call('cleanupFailed')
+        ->call('deleteBackup', $execution->id, '')->assertDispatched('error');
+    expect($execution->fresh())->not->toBeNull();
+})->with([false, true]);

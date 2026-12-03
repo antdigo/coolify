@@ -122,6 +122,7 @@ function importTransferBundleIntoNewTeam(array $bundle, $context): Team
 }
 
 test('transfer keeps every S3 destination of database and volume backups', function () {
+    $this->volumeBackup->update(['backup_mode' => 'incremental', 'full_backup_frequency' => 'monthly']);
     $bundle = app(ServerTransferExporter::class)->export($this->server);
 
     expect(collect($bundle['s3_storages'])->pluck('uuid')->sort()->values()->all())
@@ -137,7 +138,53 @@ test('transfer keeps every S3 destination of database and volume backups', funct
         ->and($databaseBackup->s3->team_id)->toBe($targetTeam->id)
         ->and(transferredBackupBuckets($volumeBackup))->toBe(['second-bucket', 'first-bucket'])
         ->and($volumeBackup->save_s3)->toBeTrue()
+        ->and($volumeBackup->full_backup_frequency)->toBe('monthly')
         ->and($volumeBackup->s3->team_id)->toBe($targetTeam->id);
+});
+
+test('transfer keeps local-only snapshots enabled', function () {
+    $this->volumeBackup->update(['backup_mode' => 'incremental', 'full_backup_frequency' => 'weekly', 'save_s3' => false, 'enabled' => true]);
+    $this->volumeBackup->syncS3Storages([]);
+    $bundle = app(ServerTransferExporter::class)->export($this->server);
+    $team = importTransferBundleIntoNewTeam($bundle, $this);
+    $backup = ScheduledVolumeBackup::where('team_id', $team->id)->sole();
+    expect($backup->full_backup_frequency)->toBe('weekly')
+        ->and($backup->enabled)->toBeTrue()
+        ->and($backup->save_s3)->toBeFalse()
+        ->and($backup->disable_local_backup)->toBeFalse();
+});
+
+test('importing without the remote destination pauses only remote-only snapshot schedules', function (bool $remoteOnly) {
+    $this->volumeBackup->update(['backup_mode' => 'incremental', 'disable_local_backup' => $remoteOnly, 'enabled' => true]);
+    $bundle = app(ServerTransferExporter::class)->export($this->server);
+    $bundle['s3_storages'] = [];
+
+    $team = importTransferBundleIntoNewTeam($bundle, $this);
+    $backup = ScheduledVolumeBackup::where('team_id', $team->id)->sole();
+    expect($backup->enabled)->toBe(! $remoteOnly)
+        ->and($backup->save_s3)->toBe($remoteOnly)
+        ->and($backup->disable_local_backup)->toBe($remoteOnly);
+})->with([false, true]);
+
+test('full archives survive transfer from old and current bundles', function (string $period) {
+    $bundle = app(ServerTransferExporter::class)->export($this->server);
+    expect($bundle['volume_backups'][0]['full_backup_frequency'])->toBe('every_run');
+    $bundle['volume_backups'][0]['full_backup_frequency'] = $period;
+
+    $team = importTransferBundleIntoNewTeam($bundle, $this);
+    expect(ScheduledVolumeBackup::where('team_id', $team->id)->sole()->backup_mode)->toBe('full');
+})->with(['once', 'every_run']);
+
+test('older incremental bundles keep remote-only backups', function () {
+    $bundle = app(ServerTransferExporter::class)->export($this->server);
+    data_forget($bundle, 'volume_backups.*.full_backup_frequency');
+    $bundle['volume_backups'][0]['backup_mode'] = 'incremental';
+
+    $team = importTransferBundleIntoNewTeam($bundle, $this);
+    $backup = ScheduledVolumeBackup::where('team_id', $team->id)->sole();
+    expect($backup->full_backup_frequency)->toBe('once')
+        ->and($backup->save_s3)->toBeTrue()
+        ->and($backup->disable_local_backup)->toBeTrue();
 });
 
 test('transfer imports bundles that only have the primary S3 destination', function () {

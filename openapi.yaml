@@ -12265,7 +12265,7 @@ paths:
       tags:
         - 'S3 Storages'
       summary: 'Validate S3 Storage'
-      description: 'Validate a storage connection. S3: lists the bucket (ListObjectsV2). SFTP, FTPS, and WebDAV: lists the backup directory; for SFTP, the first successful validation pins the host key of the server.'
+      description: 'Validate a storage connection. S3: lists the backup prefix (ListObjectsV2). SFTP, FTPS, and WebDAV: lists the backup directory; for SFTP, the first successful validation pins the host key of the server.'
       operationId: validate-s3-storage-by-uuid
       parameters:
         -
@@ -18910,6 +18910,8 @@ paths:
           description: 'The token needs the write and deploy permissions.'
         '404':
           $ref: '#/components/responses/404'
+        '422':
+          description: 'Select a remote backup destination or explicitly switch to local backups.'
       security:
         -
           bearerAuth: []
@@ -18942,6 +18944,8 @@ paths:
           description: 'The token needs the write and deploy permissions.'
         '404':
           $ref: '#/components/responses/404'
+        '422':
+          description: 'Select a remote backup destination or explicitly switch to local backups.'
       security:
         -
           bearerAuth: []
@@ -18974,6 +18978,8 @@ paths:
           description: 'The token needs the write and deploy permissions.'
         '404':
           $ref: '#/components/responses/404'
+        '422':
+          description: 'Select a remote backup destination or explicitly switch to local backups.'
       security:
         -
           bearerAuth: []
@@ -20384,6 +20390,22 @@ components:
         enabled:
           type: boolean
           default: true
+        backup_mode:
+          description: 'Legacy selector used when full_backup_frequency is omitted.'
+          type: string
+          default: full
+          enum:
+            - full
+            - incremental
+        full_backup_frequency:
+          description: 'Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials. This setting takes precedence over backup_mode.'
+          type: string
+          default: every_run
+          enum:
+            - every_run
+            - once
+            - weekly
+            - monthly
         save_s3:
           type: boolean
           default: false
@@ -20456,6 +20478,8 @@ components:
         - storage_type
         - frequency
         - enabled
+        - backup_mode
+        - full_backup_frequency
         - save_s3
         - disable_local_backup
         - stop_during_backup
@@ -20484,6 +20508,20 @@ components:
           type: string
         enabled:
           type: boolean
+        backup_mode:
+          type: string
+          enum:
+            - full
+            - incremental
+        full_backup_frequency:
+          description: 'Every run uses the standard full archive. Once, weekly and monthly select the period for sharing a full archive across differentials.'
+          type: string
+          default: every_run
+          enum:
+            - every_run
+            - once
+            - weekly
+            - monthly
         save_s3:
           type: boolean
         disable_local_backup:

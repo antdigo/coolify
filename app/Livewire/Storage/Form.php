@@ -246,7 +246,7 @@ class Form extends Component
 
             return $this->dispatch('success', 'Connection is working.', match (true) {
                 $switchedToVirtualHostedStyle => 'The provider rejects path-style URLs, so "Use path-style URLs" is now off. Save to keep it.',
-                $testedStorage->isS3() => 'Tested with "ListObjectsV2" action.',
+                $testedStorage->isS3() => 'Tested by listing the backup prefix.',
                 default => 'Tested by listing the backup directory.',
             });
         } catch (\Throwable $e) {

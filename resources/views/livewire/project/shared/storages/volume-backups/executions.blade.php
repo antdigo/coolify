@@ -8,27 +8,29 @@
 
     <div wire:poll.5000ms="$refresh">
         <x-application.settings-section title="Executions"
-            description="Review generated archives, availability, and cleanup status." flush>
-            <x-slot:actions>
-                <x-forms.button wire:click="cleanupFailed">Cleanup failed</x-forms.button>
-                <x-modal-confirmation title="Cleanup Deleted Backup Entries?" isErrorButton
-                    submitAction="cleanupDeleted()"
-                    :actions="['This permanently deletes backup execution entries whose local and S3 files have already been deleted.', 'This only removes database entries, not backup files.']"
-                    confirmationText="cleanup deleted backups"
-                    confirmationLabel="Please confirm by typing 'cleanup deleted backups' below"
-                    shortConfirmationLabel="Confirmation">
-                    <x-slot:trigger>
-                        <x-forms.button isError>Cleanup deleted</x-forms.button>
-                    </x-slot:trigger>
-                </x-modal-confirmation>
-            </x-slot:actions>
+            description="Review backup runs and availability at each destination." flush>
+            @if ($executionCount > 0)
+                <x-slot:actions>
+                    <x-forms.button wire:click="cleanupFailed">Cleanup failed</x-forms.button>
+                    <x-modal-confirmation title="Cleanup Deleted Backup Entries?" isErrorButton
+                        submitAction="cleanupDeleted()"
+                        :actions="['This permanently deletes backup execution entries whose local and S3 files have already been deleted.', 'This only removes database entries, not backup files.']"
+                        confirmationText="cleanup deleted backups"
+                        confirmationLabel="Please confirm by typing 'cleanup deleted backups' below"
+                        shortConfirmationLabel="Confirmation">
+                        <x-slot:trigger>
+                            <x-forms.button isError>Cleanup deleted</x-forms.button>
+                        </x-slot:trigger>
+                    </x-modal-confirmation>
+                </x-slot:actions>
+            @endif
 
             @if ($executionCount > 0)
                 <div class="data-table w-full overflow-x-auto">
                     <div
                         class="data-table-header volume-backup-executions-grid border-b border-neutral-200 bg-neutral-50 dark:border-white/[0.08] dark:bg-white/[0.05]">
                         <span>Status</span>
-                        <span>Archive</span>
+                        <span>Backup</span>
                         <span>Time</span>
                         <span>Size</span>
                         <span>Availability</span>
@@ -37,16 +39,12 @@
 
                     @foreach ($executions as $execution)
                         @php
+                            $incremental = $execution->backup_mode === \App\Models\ScheduledVolumeBackup::MODE_INCREMENTAL;
                             $finishedAt = $execution->finished_at ?? $execution->updated_at;
-                            $statusLabel = match (true) {
-                                $execution->status === 'running' => 'In progress',
-                                $execution->status === 'success' && $execution->s3_uploaded === false => 'S3 warning',
-                                default => str($execution->status)->headline()->toString(),
-                            };
-                            $statusType = match ($execution->status) {
-                                'running' => 'warning',
-                                'success' => $execution->s3_uploaded === false ? 'warning' : 'success',
-                                'failed' => 'error',
+                            $statusType = match (true) {
+                                $execution->source_incomplete, $execution->status === 'running' => 'warning',
+                                $execution->status === 'success' => $execution->s3_uploaded === false ? 'warning' : 'success',
+                                $execution->status === 'failed' => 'error',
                                 default => 'neutral',
                             };
                             $s3Replicas = $execution->s3Replicas;
@@ -55,13 +53,13 @@
                                 : $execution->s3_uploaded === true && ! $execution->s3_storage_deleted;
                             $executionCheckboxes = [];
                             $deleteActions = [];
-                            if (! $execution->local_storage_deleted) {
+                            if (! $execution->local_storage_deleted || $execution->local_prune_pending) {
                                 $deleteActions[] = 'This backup will be permanently deleted from local storage.';
                             }
-                            if ($hasLiveS3Copies) {
+                            if ($hasLiveS3Copies || ($incremental && $s3Replicas->contains(fn ($replica) => $replica->prune_pending || ($replica->snapshot_id && ! $replica->s3_storage_deleted)))) {
                                 $executionCheckboxes[] = [
                                     'id' => 'delete_backup_s3',
-                                    'label' => 'Delete the selected backup permanently from every S3 storage',
+                                    'label' => 'Delete the selected backup permanently from every remote storage',
                                 ];
                             }
                             if (empty($deleteActions)) {
@@ -80,11 +78,34 @@
                         <div wire:key="volume-backup-execution-{{ $execution->id }}"
                             class="data-table-row volume-backup-executions-grid min-h-16 items-center gap-x-3 border-b border-neutral-200 text-[12px] last:border-b-0 dark:border-white/[0.07]">
                             <span>
-                                <x-status-badge :status="$statusLabel" :type="$statusType" :pulse="$execution->status === 'running'" />
+                                <x-status-badge :status="$execution->statusLabel()" :type="$statusType" :pulse="$execution->status === 'running'" />
                             </span>
 
                             <span class="min-w-0">
-                                <x-forms.copy-input :text="$execution->filename ?? 'No archive name'" />
+                                @if ($incremental)
+                                    <span class="block text-[11px] text-neutral-500 dark:text-fg-dim">Incremental snapshot</span>
+                                    @if ($execution->snapshot_id)
+                                        <x-forms.copy-input :text="$execution->snapshot_id" />
+                                    @endif
+                                    @if ($execution->repository_path)
+                                        <span class="flex items-center gap-1 text-[11px] text-neutral-500 dark:text-fg-dim">
+                                            <code class="min-w-0 truncate" title="{{ $execution->repository_path }}">{{ $execution->repository_path }}</code>
+                                            <x-copy-button :value="$execution->repository_path" label="Copy repository path" />
+                                        </span>
+                                    @endif
+                                @else
+                                    <x-forms.copy-input :text="$execution->filename ?? 'No archive name'" />
+                                    @if ($execution->archive_base_id)
+                                        <span class="block text-[11px] text-neutral-500 dark:text-fg-dim">Differential archive</span>
+                                        @if ($execution->archiveBase?->isDownloadable())
+                                            @can('manageBackups', $resource)
+                                                <button type="button" class="underline" wire:click="downloadBackup({{ $execution->archive_base_id }})">Download full archive</button>
+                                            @endcan
+                                        @else
+                                            <span class="block text-[11px] text-neutral-500 dark:text-fg-dim">Full archive unavailable</span>
+                                        @endif
+                                    @endif
+                                @endif
                             </span>
 
                             <span class="text-[11px] text-neutral-500 dark:text-fg-faint"
@@ -98,26 +119,38 @@
                             </span>
 
                             <span class="tabular-nums text-neutral-500 dark:text-fg-dim">
-                                {{ $execution->size > 0 ? formatBytes($execution->size) : '-' }}
+                                @if ($incremental && $execution->snapshot_id)
+                                    {{ formatBytes($execution->size) }} added
+                                @else
+                                    {{ $execution->size > 0 ? formatBytes($execution->size) : '-' }}
+                                @endif
                             </span>
 
                             <span class="flex flex-wrap gap-1">
-                                <x-status-badge :status="$execution->local_storage_deleted ? 'Local deleted' : 'Local'"
-                                    :type="$execution->local_storage_deleted ? 'neutral' : 'success'" />
+                                @if ($incremental && $execution->local_repository)
+                                    @php($localStatus = $execution->localSnapshotStatus())
+                                    <x-status-badge label="Local repository" :status="$localStatus"
+                                        :type="match ($localStatus) { 'Available' => 'success', 'Partial' => 'warning', default => 'neutral' }" />
+                                @elseif (! $incremental)
+                                    <x-status-badge :status="$execution->local_storage_deleted ? 'Local deleted' : 'Local'"
+                                        :type="$execution->local_storage_deleted ? 'neutral' : 'success'" />
+                                @endif
                                 @foreach ($s3Replicas as $replica)
-                                    <x-status-badge wire:key="volume-backup-replica-{{ $replica->id }}"
-                                        :label="$replica->s3?->name ?? 'Removed S3 storage'"
-                                        :status="$replica->s3_storage_deleted
-                                            ? 'deleted'
-                                            : match ($replica->s3_uploaded) {
-                                                true => null,
-                                                false => 'failed',
-                                                default => $execution->status === 'running' ? 'pending' : 'not uploaded',
+                                    @php($replicaStatus = $execution->replicaStatus($replica))
+                                    <span wire:key="volume-backup-replica-{{ $replica->id }}" class="min-w-0 max-w-full">
+                                        <x-status-badge
+                                            :label="$replica->s3?->team_id === $backup->team_id ? $replica->s3->name : 'Unavailable'"
+                                            :status="$incremental ? $replicaStatus : ($replicaStatus === 'Delivered' ? null : strtolower($replicaStatus))"
+                                            :type="match ($replicaStatus) {
+                                                'Delivered' => 'success', 'Partial' => 'warning', 'Failed' => 'error', default => 'neutral',
                                             }"
-                                        :type="$replica->s3_storage_deleted || $replica->s3_uploaded === null
-                                            ? 'neutral'
-                                            : ($replica->s3_uploaded ? 'success' : 'error')"
-                                        :title="$replica->message" />
+                                            :title="$replica->message" />
+                                        @if ($incremental && $replica->snapshot_id)
+                                            <x-forms.copy-input :text="$replica->snapshot_id" />
+                                        @elseif ($replica->object_path && $replica->s3_uploaded && ! $replica->s3_storage_deleted)
+                                            <x-copy-button :value="$replica->object_path" label="Copy archive key" />
+                                        @endif
+                                    </span>
                                 @endforeach
                                 @if ($s3Replicas->isEmpty() && $execution->s3_uploaded !== null)
                                     <x-status-badge
@@ -139,14 +172,14 @@
                             </span>
 
                             <span class="flex items-center justify-end gap-1">
-                                @if ($execution->status === 'success' && $execution->isDownloadable())
+                                @if (! $incremental && $execution->status === 'success' && $execution->isDownloadable())
                                     <button type="button" class="icon-button shrink-0"
                                         x-on:click="download_volume_backup_file('{{ $execution->id }}')"
                                         title="Download backup" aria-label="Download backup">
                                         <x-reicon name="upload" class="size-3.5 rotate-180" />
                                     </button>
                                 @endif
-                                @if ($recoveryPending && $execution->status !== 'running')
+                                @if ($recoveryPending && ! $incremental)
                                     <x-table.row-actions label="Backup actions">
                                         <x-table.row-action wire:click="retryRecovery({{ $execution->id }})"
                                             wire:loading.attr="disabled"
@@ -155,9 +188,9 @@
                                             <x-modal-confirmation title="Confirm Backup Deletion?" buttonFullWidth
                                                 submitAction="deleteBackup({{ $execution->id }})"
                                                 :checkboxes="$executionCheckboxes" :actions="$deleteActions"
-                                                confirmationText="{{ $execution->filename }}"
-                                                confirmationLabel="Please confirm the execution of the actions by entering the Backup Filename below"
-                                                shortConfirmationLabel="Backup Filename">
+                                                confirmationText="{{ $incremental ? ($execution->snapshot_id ?? $execution->uuid) : $execution->filename }}"
+                                                confirmationLabel="{{ $incremental ? 'Enter the snapshot or execution ID to confirm.' : 'Enter the backup filename to confirm.' }}"
+                                                shortConfirmationLabel="{{ $incremental ? 'Snapshot or execution ID' : 'Backup Filename' }}">
                                                 <x-slot:trigger>
                                                     <x-table.row-action>Delete</x-table.row-action>
                                                 </x-slot:trigger>
@@ -175,9 +208,9 @@
                                     <x-modal-confirmation title="Confirm Backup Deletion?" isErrorButton
                                         submitAction="deleteBackup({{ $execution->id }})"
                                         :checkboxes="$executionCheckboxes" :actions="$deleteActions"
-                                        confirmationText="{{ $execution->filename }}"
-                                        confirmationLabel="Please confirm the execution of the actions by entering the Backup Filename below"
-                                        shortConfirmationLabel="Backup Filename">
+                                        confirmationText="{{ $incremental ? ($execution->snapshot_id ?? $execution->uuid) : $execution->filename }}"
+                                        confirmationLabel="{{ $incremental ? 'Enter the snapshot or execution ID to confirm.' : 'Enter the backup filename to confirm.' }}"
+                                        shortConfirmationLabel="{{ $incremental ? 'Snapshot or execution ID' : 'Backup Filename' }}">
                                         <x-slot:trigger>
                                             <button type="button"
                                                 class="icon-button shrink-0 text-red-500 hover:text-red-600 dark:text-red-400 dark:hover:text-red-300"
@@ -186,6 +219,12 @@
                                             </button>
                                         </x-slot:trigger>
                                     </x-modal-confirmation>
+                                @endif
+                                @if ($execution->canRetryDelivery($currentDestinationIds))
+                                    @can('manageBackups', $resource)
+                                        <x-forms.button type="button" wire:click="retryDelivery({{ $execution->id }})"
+                                            wire:loading.attr="disabled" wire:target="retryDelivery({{ $execution->id }})">Retry delivery</x-forms.button>
+                                    @endcan
                                 @endif
                             </span>
 
