@@ -24,8 +24,11 @@ use App\Notifications\Dto\DiscordMessage;
 use App\Notifications\VolumeBackup\BackupSuccess;
 use App\Services\HorizonNodeDrainer;
 use App\Services\ScheduledJobDeliveryService;
+use Aws\Command;
+use Aws\Exception\AwsException;
 use Aws\Result;
 use Aws\S3\S3Client;
+use GuzzleHttp\Psr7\Response;
 use Illuminate\Filesystem\AwsS3V3Adapter;
 use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -94,11 +97,20 @@ function createMultiDestinationVolumeBackup(array $backupAttributes = []): array
     return [$backup->fresh(), $storages[0], $storages[1], $server];
 }
 
+function fakeMultiDestinationS3Client(): S3Client
+{
+    $client = Mockery::mock(S3Client::class);
+    $client->shouldReceive('getObjectLockConfiguration')->byDefault()->andReturn(new Result);
+
+    return $client;
+}
+
 function fakeMultiDestinationS3Disks(): FilesystemAdapter
 {
     $sshDisk = Storage::fake('ssh-keys');
     $disk = Mockery::mock(FilesystemAdapter::class);
     $disk->shouldReceive('files')->zeroOrMoreTimes()->andReturn([]);
+    $disk->shouldReceive('getClient')->byDefault()->andReturn(fakeMultiDestinationS3Client());
     $disk->shouldReceive('delete')->zeroOrMoreTimes()->andReturnTrue();
     Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
     Storage::shouldReceive('build')->zeroOrMoreTimes()->andReturn($disk);
@@ -147,6 +159,27 @@ it('streams one full archive directly to all eligible destinations when local co
         ->and($execution->s3Replicas()->where('s3_uploaded', true)->count())->toBe(2);
 });
 
+it('sends a checksum even when a streaming key cannot read the bucket lock configuration', function () {
+    [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $disk = fakeMultiDestinationS3Disks();
+    $client = fakeMultiDestinationS3Client();
+    $disk->shouldReceive('getClient')->andReturn($client);
+    $client->shouldReceive('getObjectLockConfiguration')->withArgs(fn (array $request) => $request['Bucket'] === $first->bucket)
+        ->andReturn(new Result);
+    $client->shouldReceive('getObjectLockConfiguration')->withArgs(fn (array $request) => $request['Bucket'] === $second->bucket)
+        ->andThrow(new AwsException('Access denied', new Command('GetObjectLockConfiguration'), ['response' => new Response(403)]));
+    fakeRemoteProcesses([
+        '*relay_archive*' => "size=128\n{$first->id}=128\n{$second->id}=128",
+        '*' => '',
+    ]);
+
+    (new VolumeBackupJob($backup))->handle();
+
+    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'relay_archive')
+        && substr_count(remoteProcessScript($process), '--checksum=MD5') === 1
+        && preg_match('~--checksum=MD5.{1,24}destination'.$second->id.'/'.preg_quote($second->bucket, '~').'/~', remoteProcessScript($process)) === 1);
+});
+
 it('keeps the usable copy when one direct recipient fails', function (bool $firstFailed) {
     [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     fakeMultiDestinationS3Disks();
@@ -169,7 +202,7 @@ it('keeps the usable copy when one direct recipient fails', function (bool $firs
 it('keeps reconciliation pending when one streamed destination may still commit', function () {
     [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     $disk = fakeMultiDestinationS3Disks();
-    $client = Mockery::mock(S3Client::class);
+    $client = fakeMultiDestinationS3Client();
     $disk->shouldReceive('getClient')->andReturn($client);
     $client->shouldReceive('listObjectsV2')->once()->withArgs(fn (array $query) => $query['Bucket'] === $second->bucket)
         ->andReturn(new Result);
@@ -269,7 +302,7 @@ it('recovers a streamed object committed before the worker saved its database re
     $sshDisk = Storage::fake('ssh-keys');
     Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
     foreach ([$live, $missing] as $copy) {
-        $client = Mockery::mock(S3Client::class);
+        $client = fakeMultiDestinationS3Client();
         $key = ltrim($copy->object_path, '/');
         $client->shouldReceive('listObjectsV2')->once()
             ->with(['Bucket' => $copy->s3->bucket, 'Prefix' => $key, 'MaxKeys' => 1])
@@ -323,7 +356,7 @@ it('rechecks a multipart commit that is still becoming visible after the worker 
     ]);
     $key = ltrim($replica->object_path, '/');
     $disk = fakeMultiDestinationS3Disks();
-    $client = Mockery::mock(S3Client::class);
+    $client = fakeMultiDestinationS3Client();
     $disk->shouldReceive('getClient')->andReturn($client);
     $client->shouldReceive('listObjectsV2')->twice()
         ->with(['Bucket' => $first->bucket, 'Prefix' => $key, 'MaxKeys' => 1])
@@ -892,7 +925,7 @@ it('streams a differential only to destinations that have a confirmed full archi
         'backup_mode' => 'incremental', 'full_backup_frequency' => 'weekly', 'disable_local_backup' => true,
     ]);
     $disk = fakeMultiDestinationS3Disks();
-    $query = Mockery::mock(S3Client::class);
+    $query = fakeMultiDestinationS3Client();
     $disk->shouldReceive('getClient')->andReturn($query);
     $captured = [];
     fakeRemoteProcesses([

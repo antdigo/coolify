@@ -969,15 +969,10 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 }
                 $this->setMinioClientAlias($server, $container, $storage, $resolve, $alias, $storage->minioClientEnvOptions(), min(15, $remaining));
 
-                $bucket = escapeshellarg($alias.'/'.$storage->bucket);
                 $object = escapeshellarg($alias.'/'.$storage->bucket.$locations[$storage->id]);
                 $env = 'export MC_JSON=false MC_QUIET=false MC_NO_COLOR=true MC_REGION='.escapeshellarg($storage->region ?: 'us-east-1').'; '
                     .($storage->skip_tls_verification ? 'export MC_INSECURE=true; ' : '');
-                $retention = instant_remote_process([
-                    'docker exec '.$storage->minioClientEnvOptions().' '.escapeshellarg($container)
-                        .' mc retention info --default --json'.$resolve.' '.$bucket,
-                ], $server, throwError: false, timeout: 5, disableMultiplexing: true, maxAttempts: 1);
-                $checksum = str_contains((string) $retention, '"enabled":"Enabled"') ? S3Storage::MINIO_CLIENT_CHECKSUM_OPTION : '';
+                $checksum = $storage->minioStreamChecksumOption();
                 $reportedSize = escapeshellarg('s/^ *\([0-9][0-9]*\) bytes -> .*/\1/p');
                 $statSize = escapeshellarg('s/.*"size":\([0-9][0-9]*\).*/\1/p');
                 $uploads[$storage->id] = $env.'set -o pipefail; '

@@ -913,6 +913,22 @@ class S3Storage extends BaseModel
         return false;
     }
 
+    public function minioStreamChecksumOption(): string
+    {
+        try {
+            $lock = $this->filesystem()->getClient()->getObjectLockConfiguration([
+                'Bucket' => $this->bucket,
+                '@http' => ['timeout' => 5, 'connect_timeout' => 5],
+                '@retries' => 0,
+            ]);
+
+            return ($lock['ObjectLockConfiguration']['ObjectLockEnabled'] ?? null) === 'Enabled' ? self::MINIO_CLIENT_CHECKSUM_OPTION : '';
+        } catch (AwsException $exception) {
+            // Prefix-scoped keys may be allowed to upload, including to a bucket with default retention.
+            return $exception->getStatusCode() === 403 ? self::MINIO_CLIENT_CHECKSUM_OPTION : '';
+        }
+    }
+
     /**
      * The `mc alias set` options. `--api S3v4` signs as filesystem() does. Without it, mc probes the signature
      * version on every run, and a network error during the probe makes it try S3v2, which most providers reject.
