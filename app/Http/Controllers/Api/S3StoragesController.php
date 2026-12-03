@@ -605,7 +605,7 @@ class S3StoragesController extends Controller
 
     #[OA\Post(
         summary: 'Validate S3 Storage',
-        description: 'Validate a storage connection. S3: lists the bucket (ListObjectsV2). SFTP, FTPS, and WebDAV: lists the backup directory; for SFTP, the first successful validation pins the host key of the server.',
+        description: 'Validate a storage connection. S3: lists the backup prefix (ListObjectsV2). SFTP, FTPS, and WebDAV: lists the backup directory; for SFTP, the first successful validation pins the host key of the server.',
         path: '/s3-storages/{uuid}/validate',
         operationId: 'validate-s3-storage-by-uuid',
         security: [

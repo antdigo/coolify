@@ -844,13 +844,14 @@ class S3Storage extends BaseModel
     }
 
     /**
-     * Tests the connection with ListObjectsV2. When the provider rejects path-style URLs, it tests again with
-     * virtual-hosted-style URLs and keeps that style when it works.
+     * Tests ListObjectsV2 under the backup prefix. When the provider rejects path-style URLs, it tests again
+     * with virtual-hosted-style URLs and keeps that style when it works.
      */
     private function listFilesWithAddressingStyleFallback(): void
     {
+        $prefix = ltrim(backup_dir(), '/');
         try {
-            $this->filesystem()->files();
+            $this->filesystem()->files($prefix);
         } catch (\Throwable $exception) {
             if (! $this->usesPathStyleEndpoint() || ! self::isPathStyleRejection($exception)) {
                 throw $exception;
@@ -858,7 +859,7 @@ class S3Storage extends BaseModel
 
             $this->use_path_style_endpoint = false;
             try {
-                $this->filesystem()->files();
+                $this->filesystem()->files($prefix);
             } catch (\Throwable) {
                 $this->use_path_style_endpoint = true;
 

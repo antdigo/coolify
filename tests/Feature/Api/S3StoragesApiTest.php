@@ -523,11 +523,11 @@ describe('DELETE /api/v1/s3-storages/{uuid}', function () {
 });
 
 describe('POST /api/v1/s3-storages/{uuid}/validate', function () {
-    test('validates a working s3 storage connection', function () {
+    test('validates an s3 storage scoped to the backup prefix', function () {
         $storage = createS3StorageForTeam($this->team);
 
         $disk = Mockery::mock(FilesystemAdapter::class);
-        $disk->expects('files')->once()->andReturn([]);
+        $disk->expects('files')->with('data/coolify/backups')->once()->andReturn([]);
         Storage::expects('build')->once()->andReturn($disk);
 
         $response = $this->withHeaders([
