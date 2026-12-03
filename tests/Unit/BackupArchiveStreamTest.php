@@ -60,3 +60,13 @@ it('persists producer size before the recipient can finish and then records the 
         rmdir($directory);
     }
 });
+
+it('drops a stalled recipient without losing bytes at a healthy recipient', function (int $stalledId) {
+    $commands = [11 => 'wc -c', 22 => 'wc -c'];
+    $commands[$stalledId] = 'sleep 20; wc -c';
+    $command = BackupArchiveStream::command('head -c 2097152 /dev/zero', $commands, writeTimeout: 1);
+    $process = Process::fromShellCommandline($command, timeout: 8)->mustRun();
+
+    $successfulId = $stalledId === 11 ? 22 : 11;
+    expect($process->getOutput())->toBe("size=2097152\n{$successfulId}=2097152\n");
+})->with([11, 22]);

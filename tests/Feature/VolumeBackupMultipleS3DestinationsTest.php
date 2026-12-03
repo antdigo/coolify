@@ -126,7 +126,7 @@ it('streams one full archive directly to all eligible destinations when local co
     [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     fakeMultiDestinationS3Disks();
     fakeRemoteProcesses([
-        '*tee*' => "size=128\n{$first->id}=128\n{$second->id}=128",
+        '*relay_archive*' => "size=128\n{$first->id}=128\n{$second->id}=128",
         '*' => '',
     ]);
 
@@ -135,7 +135,7 @@ it('streams one full archive directly to all eligible destinations when local co
     $execution = ScheduledVolumeBackupExecution::query()->sole();
     Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), 'du -b')
         || str_contains(remoteProcessScript($process), 'mc cp'));
-    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'tee')
+    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'relay_archive')
         && substr_count(remoteProcessScript($process), 'tar -I') === 1
         && str_contains(remoteProcessScript($process), 'first-bucket')
         && str_contains(remoteProcessScript($process), 'second-bucket'));
@@ -150,7 +150,7 @@ it('keeps the usable copy when one direct recipient fails', function (bool $firs
     fakeMultiDestinationS3Disks();
     [$failed, $survived] = $firstFailed ? [$first, $second] : [$second, $first];
     fakeRemoteProcesses([
-        '*tee*' => "size=128\n{$survived->id}=128",
+        '*relay_archive*' => "size=128\n{$survived->id}=128",
         '*' => '',
     ]);
 
@@ -169,7 +169,7 @@ it('uses independent object keys for two storage records pointing at the same bu
     $second->update(['bucket' => $first->bucket, 'endpoint' => $first->endpoint]);
     $disk = fakeMultiDestinationS3Disks();
     fakeRemoteProcesses([
-        '*tee*' => "size=128\n{$first->id}=128",
+        '*relay_archive*' => "size=128\n{$first->id}=128",
         '*' => '',
     ]);
 
@@ -297,7 +297,7 @@ it('records a failed execution when no direct recipient completes the archive', 
     [$backup] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     fakeMultiDestinationS3Disks();
     fakeRemoteProcesses([
-        '*tee*' => 'size=128',
+        '*relay_archive*' => 'size=128',
         '*' => '',
     ]);
 
@@ -313,7 +313,7 @@ it('records the healthy stream when another destination is deleted during the up
     [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     fakeMultiDestinationS3Disks();
     fakeRemoteProcesses([
-        '*tee*' => function () use ($first, $second) {
+        '*relay_archive*' => function () use ($first, $second) {
             $first->delete();
 
             return "size=128\n{$second->id}=128";
@@ -347,7 +347,7 @@ it('selects only workload containers before starting a streaming helper', functi
 
             return '';
         },
-        '*tee*' => "size=128\n{$first->id}=128\n{$second->id}=128",
+        '*relay_archive*' => "size=128\n{$first->id}=128\n{$second->id}=128",
         '*mc pipe*' => '128',
         '*' => '',
     ]);
@@ -741,6 +741,56 @@ it('uses the normal archive flow for a full baseline and the next differential a
         ->and($next->archive_base_id)->toBeNull();
 });
 
+it('can retire an old full archive and its last differential in the same size pass', function () {
+    [$backup, , , $server] = createMultiDestinationVolumeBackup([
+        'save_s3' => false, 'retention_amount_locally' => 0, 'retention_days_locally' => 0,
+        'retention_max_storage_locally' => 15,
+    ]);
+    $archive = fn (string $name, int $size, array $settings = []) => $backup->executions()->create([
+        ...$settings, 'status' => 'success', 'filename' => '/data/coolify/backups/'.$name.'.tar.gz',
+        'size' => $size * 1024 ** 3, 'local_storage_deleted' => false, 'archive_period' => 'weekly-test',
+    ]);
+    $old = $archive('old-base', 10);
+    $delta = $archive('old-delta', 1, ['archive_base_id' => $old->id]);
+    $latest = $archive('new-base', 10);
+    fakeRemoteProcesses([]);
+
+    app(PruneVolumeBackups::class)->handle($backup, $server, 'volume-backup-test', time() + 30, includeSnapshots: false);
+
+    expect($old->refresh()->local_storage_deleted)->toBeTrue()
+        ->and($delta->refresh()->local_storage_deleted)->toBeTrue()
+        ->and($latest->refresh()->local_storage_deleted)->toBeFalse();
+});
+
+it('retains the full archive on a destination while its differential receipt is pending', function (array $retention) {
+    [$backup, $storage, , $server] = createMultiDestinationVolumeBackup([
+        'disable_local_backup' => true, 'retention_amount_s3' => 0, 'retention_days_s3' => 0, ...$retention,
+    ]);
+    $archive = fn (array $settings) => $backup->executions()->create([
+        ...$settings, 'local_storage_deleted' => true, 'archive_period' => 'weekly-test',
+        'filename' => '/data/coolify/backups/fixture.tar.gz', 'size' => 10 * 1024 ** 3,
+    ]);
+    $base = $archive(['status' => 'success']);
+    $baseCopy = $base->s3Replicas()->create(['s3_storage_id' => $storage->id, 's3_uploaded' => true]);
+    $delta = $archive(['status' => 'failed', 'archive_base_id' => $base->id, 's3_cleanup_pending' => true]);
+    $delta->s3Replicas()->create(['s3_storage_id' => $storage->id]);
+    $new = $archive(['status' => 'success']);
+    $new->s3Replicas()->create(['s3_storage_id' => $storage->id, 's3_uploaded' => true]);
+    fakeMultiDestinationS3Disks();
+    fakeRemoteProcesses([]);
+
+    app(PruneVolumeBackups::class)->handle($backup, $server, 'volume-backup-test', time() + 30, includeSnapshots: false);
+    expect($baseCopy->refresh()->s3_storage_deleted)->toBeFalse()
+        ->and($backup->executions()->whereKey($base->id)->withoutRetainedDifferentials()->exists())->toBeFalse();
+
+    $delta->update(['s3_cleanup_pending' => false]);
+    app(PruneVolumeBackups::class)->handle($backup, $server, 'volume-backup-test', time() + 30, includeSnapshots: false);
+    expect($baseCopy->refresh()->s3_storage_deleted)->toBeTrue();
+})->with([
+    'backup count' => [['retention_amount_s3' => 1]],
+    'storage budget' => [['retention_max_storage_s3' => 15]],
+]);
+
 it('streams a differential only to destinations that have a confirmed full archive', function () {
     [$backup, $first, $second] = createMultiDestinationVolumeBackup([
         'backup_mode' => 'incremental', 'full_backup_frequency' => 'weekly', 'disable_local_backup' => true,
@@ -751,7 +801,7 @@ it('streams a differential only to destinations that have a confirmed full archi
     $captured = [];
     fakeRemoteProcesses([
         '*test -s *archive.snar*' => 'remote',
-        '*tee*' => function ($process) use ($first, $second, &$captured) {
+        '*relay_archive*' => function ($process) use ($first, $second, &$captured) {
             $captured[] = remoteProcessScript($process);
 
             return count($captured) === 1 ? "size=128\n{$first->id}=128\n{$second->id}=128" : "size=64\n{$first->id}=64";

@@ -53,9 +53,17 @@ class PruneVolumeBackups
         $baseSelected = $executionId !== null && $backup->executions()->whereKey($executionId)
             ->whereNotNull('archive_period')->whereNull('archive_base_id')->exists();
         $locations = $this->archiveLocations($backup, $local, $remote, $explicit, $baseSelected ? null : $executionId);
+        $pendingBases = $remote ? $backup->executions()
+            ->whereNotNull('archive_base_id')->where('s3_cleanup_pending', true)
+            ->with(['s3Replicas' => fn ($query) => $query->where('s3_storage_deleted', false)])
+            ->get()->flatMap(fn ($execution) => $execution->s3Replicas->map(fn ($replica) => [
+                'storage' => $replica->s3_storage_id, 'base' => $execution->archive_base_id,
+            ]))->groupBy('storage')->map(fn ($records) => $records->pluck('base')->unique()) : collect();
         if ($baseSelected) {
             foreach ($locations as $copies) {
-                if (collect($copies)->contains('execution.archive_base_id', $executionId)) {
+                $replica = $copies[0]['replica'] ?? null;
+                if (collect($copies)->contains('execution.archive_base_id', $executionId)
+                    || ($replica && $pendingBases->get($replica->s3_storage_id, collect())->contains($executionId))) {
                     throw new RuntimeException('Remove the dependent differential archives before deleting their full archive.');
                 }
             }
@@ -104,6 +112,7 @@ class PruneVolumeBackups
             $location = collect($receipts)->sortBy([['execution.created_at', 'desc'], ['execution.id', 'desc']])->values();
             $replica = $location->first()['replica'];
             $storage = $replica?->s3;
+            $deliveryBases = $replica ? $pendingBases->get($replica->s3_storage_id, collect()) : collect();
             $live = $location->filter(function (array $copy): bool {
                 $replica = $copy['replica'];
                 $execution = $copy['execution'];
@@ -119,10 +128,10 @@ class PruneVolumeBackups
             $repositories = $location->where('execution.backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL)->groupBy('execution.repository_path');
             try {
                 if (! $explicit) {
-                    $expired = $expired->except($this->requiredArchiveBases($live)->all());
+                    $expired = $expired->except($this->requiredArchiveBases($live->diffKeys($expired))->merge($deliveryBases)->all());
                 }
                 $batches = $this->removalBatches($expired, $live, $explicit ? 0 : ($replica ? $backup->retention_max_storage_s3 : $backup->retention_max_storage_locally),
-                    $destinationIds, fn (string $path) => $runner->repositoryBytes($server, $storage, $path, $name, $deadline));
+                    $destinationIds, $deliveryBases, fn (string $path) => $runner->repositoryBytes($server, $storage, $path, $name, $deadline));
                 foreach ($batches as $pass => $batch) {
                     $archives = $batch->where('execution.backup_mode', ScheduledVolumeBackup::MODE_FULL);
                     if ($archives->isNotEmpty()) {
@@ -240,7 +249,7 @@ class PruneVolumeBackups
         return $copies->pluck('execution.archive_base_id')->filter()->unique();
     }
 
-    private function removalBatches(Collection $expired, Collection $live, float $maxGb, array $destinationIds, callable $measure): \Generator
+    private function removalBatches(Collection $expired, Collection $live, float $maxGb, array $destinationIds, Collection $deliveryBases, callable $measure): \Generator
     {
         yield $expired;
         if ($maxGb <= 0) {
@@ -251,9 +260,10 @@ class PruneVolumeBackups
         $kept = $live->except($expired->keys()->all());
         // Preserve the newest complete point, even when it alone exceeds the budget.
         $latest = $kept->firstWhere('execution.source_incomplete', false) ?? $kept->first();
-        $required = $this->requiredArchiveBases($kept);
+        $baseUses = $kept->pluck('execution.archive_base_id')->filter()->countBy();
+        $protected = [];
         $candidates = $kept->reverse()->reject(fn ($copy) => $copy === $latest
-            || $required->contains($copy['execution']->id) || $this->awaitingDelivery($copy, $destinationIds));
+            || $deliveryBases->contains($copy['execution']->id) || $this->awaitingDelivery($copy, $destinationIds));
         if ($candidates->isEmpty()) {
             return;
         }
@@ -266,10 +276,23 @@ class PruneVolumeBackups
             if ($total <= $maxBytes) {
                 break;
             }
+            if ($baseUses->get($id, 0) > 0) {
+                $protected[$id] = $copy;
+
+                continue;
+            }
             $path = $copy['execution']->repository_path;
             if ($path === null) {
                 $archives->put($id, $copy);
                 $total -= $copy['execution']->size;
+                $baseId = $copy['execution']->archive_base_id;
+                if ($baseId !== null) {
+                    $baseUses[$baseId] -= 1;
+                    if ($total > $maxBytes && $baseUses[$baseId] === 0 && isset($protected[$baseId])) {
+                        $archives->put($baseId, $protected[$baseId]);
+                        $total -= $protected[$baseId]['execution']->size;
+                    }
+                }
 
                 continue;
             }

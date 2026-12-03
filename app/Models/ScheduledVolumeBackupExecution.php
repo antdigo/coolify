@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Traits\HasS3Replicas;
 use App\Traits\RecordsWorkerHost;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Collection;
@@ -66,6 +67,21 @@ class ScheduledVolumeBackupExecution extends BaseModel
     public function archiveBase(): BelongsTo
     {
         return $this->belongsTo(self::class, 'archive_base_id');
+    }
+
+    public function archiveDependents(): HasMany
+    {
+        return $this->hasMany(self::class, 'archive_base_id');
+    }
+
+    public function scopeWithoutRetainedDifferentials(Builder $query): Builder
+    {
+        return $query->whereDoesntHave('archiveDependents', fn (Builder $dependent) => $dependent
+            ->where(fn (Builder $copy) => $copy->where('local_storage_deleted', false)
+                ->orWhere('status', 'running')
+                ->orWhere('s3_cleanup_pending', true)
+                ->orWhereHas('s3Replicas', fn (Builder $remote) => $remote
+                    ->where('s3_uploaded', true)->where('s3_storage_deleted', false))));
     }
 
     public function isDownloadable(): bool

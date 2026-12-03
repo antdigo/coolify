@@ -44,13 +44,14 @@ final class VolumeArchiveBaseline
         }
 
         $local = ! $backup->disable_local_backup && ! $base->local_storage_deleted;
-        $commands = ['test -s '.escapeshellarg(self::file($base)).' || exit 1'];
+        $script = 'test -s '.escapeshellarg(self::file($base)).' || exit 1; ';
         if ($local) {
-            $commands[] = 'test -s '.escapeshellarg($base->filename).' && echo local || echo missing';
+            $script .= 'size=$(stat -c %s -- '.escapeshellarg($base->filename).') && [ "$size" = '.escapeshellarg((string) $base->size).' ]'
+                .' && echo local || echo missing';
         } else {
-            $commands[] = 'echo remote';
+            $script .= 'echo remote';
         }
-        $state = instant_remote_process($commands, $server, throwError: false, timeout: 10, disableMultiplexing: true, maxAttempts: 1);
+        $state = instant_remote_process(['sh -c '.escapeshellarg($script)], $server, throwError: false, timeout: 10, disableMultiplexing: true, maxAttempts: 1);
         if (! in_array($state, ['local', 'remote', 'missing'], true)) {
             return [null, $destinations];
         }

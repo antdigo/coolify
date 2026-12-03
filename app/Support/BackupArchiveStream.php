@@ -5,15 +5,20 @@ namespace App\Support;
 final class BackupArchiveStream
 {
     /** @param array<int, string> $uploads Commands consuming the archive on stdin and reporting stored bytes on stdout. */
-    public static function command(string $capture, array $uploads, ?string $state = null): string
+    public static function command(string $capture, array $uploads, ?string $state = null, int $writeTimeout = 30): string
     {
         $script = <<<'BASH'
             set -eo pipefail
             umask 077
-            work=$(mktemp -d)
+            if [ -w /dev/shm ]; then
+                work=$(mktemp -d /dev/shm/coolify-archive.XXXXXXXX)
+            else
+                work=$(mktemp -d)
+            fi
             capture=$1
             state=$2
-            shift 2
+            write_timeout=$3
+            shift 3
             ids=()
             pipes=()
             workers=()
@@ -60,7 +65,34 @@ final class BackupArchiveStream
             for pipe in "${pipes[@]}"; do
                 IFS= read -r signal <&4
             done
-            size=$(sh -c "$capture" | tee "${pipes[@]}" | wc -c)
+            relay_archive() {
+                local total=0 chunk="$work/chunk" bytes index delivered dd_command timeout_command
+                dd_command=$(command -v gdd || command -v dd) || return
+                timeout_command=$(command -v gtimeout || command -v timeout) || return
+                while :; do
+                    "$dd_command" iflag=fullblock bs=8M count=1 of="$chunk" 2>/dev/null || return
+                    bytes=$(wc -c <"$chunk")
+                    [ "$bytes" -gt 0 ] || break
+
+                    delivered=false
+                    for index in "${!pipes[@]}"; do
+                        [ ! -e "$work/${ids[$index]}.dropped" ] || continue
+                        # Cancel a blocked write without closing the healthy recipients' pipes.
+                        if "$timeout_command" -k 2 "${write_timeout}s" sh -c 'exec cat "$1" >"$2"' sh "$chunk" "${pipes[$index]}"; then
+                            delivered=true
+                        else
+                            touch "$work/${ids[$index]}.dropped" || return
+                            kill -KILL -- "-${workers[$index]}" 2>/dev/null || true
+                        fi
+                    done
+                    "$delivered" || return 1
+                    total=$((total + bytes))
+                done
+
+                printf '%s\n' "$total"
+            }
+
+            size=$(sh -c "$capture" | relay_archive)
             size=${size//[[:space:]]/}
             [ "$size" -gt 0 ]
             if [ -n "$state" ]; then
@@ -98,7 +130,7 @@ final class BackupArchiveStream
             done
             BASH;
 
-        $arguments = [escapeshellarg($capture), escapeshellarg($state ?? '')];
+        $arguments = [escapeshellarg($capture), escapeshellarg($state ?? ''), (string) max(1, $writeTimeout)];
         foreach ($uploads as $id => $command) {
             $arguments[] = (string) (int) $id;
             $arguments[] = escapeshellarg($command);

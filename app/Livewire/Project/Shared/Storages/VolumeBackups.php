@@ -321,6 +321,7 @@ class VolumeBackups extends Component
             ->where(fn ($query) => $query
                 ->whereNull('filename')
                 ->orWhere('local_storage_deleted', true))
+            ->withoutRetainedDifferentials()
             ->delete() ?? 0;
 
         $this->dispatch(
@@ -346,6 +347,7 @@ class VolumeBackups extends Component
                 ->orWhereNull('s3_uploaded')
                 ->orWhere('s3_uploaded', false))
             ->withoutLiveS3Copies()
+            ->withoutRetainedDifferentials()
             ->delete() ?? 0;
 
         $this->dispatch(
@@ -447,6 +449,11 @@ class VolumeBackups extends Component
                 $this->dispatch('error', 'Wait for the backup and recovery operations to finish before deleting it.');
 
                 return false;
+            }
+
+            if ($execution->archive_period !== null && $execution->archive_base_id === null
+                && ! $this->backup->executions()->whereKey($execution->id)->withoutRetainedDifferentials()->exists()) {
+                throw new \RuntimeException('Remove the dependent differential archives before deleting their full archive.');
             }
 
             app(PruneVolumeBackups::class)->handle($this->backup, $this->backup->server(), 'volume-backup-'.$execution->uuid,

@@ -137,9 +137,11 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         }
 
         $period = $this->differentialArchive ? VolumeArchiveBaseline::period($this->backup, $server) : null;
+        $directOnly = $this->differentialArchive && $this->backup->disable_local_backup;
+        $eligible = $directOnly ? $destinations->filter($this->supportsS3Streaming(...)) : $destinations;
         [$base, $captureDestinations] = $period === null
             ? [null, $destinations]
-            : VolumeArchiveBaseline::select($this->backup, $server, $period, $destinations);
+            : VolumeArchiveBaseline::select($this->backup, $server, $period, $eligible);
         $this->execution = $this->backup->executions()->create([
             'uuid' => $this->archiveExecutionUuid ?? $this->incrementalExecutionUuid,
             's3_storage_id' => $captureDestinations->first()?->id,
@@ -148,10 +150,16 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         ]);
         // The cURL fallback needs a known file size before it can upload.
         $streamToS3 = $this->backup->disable_local_backup && $captureDestinations->isNotEmpty()
-            && $captureDestinations->every(fn (S3Storage $storage) => $storage->isS3() && ! $storage->usesCurlTransfer());
+            && $captureDestinations->every($this->supportsS3Streaming(...));
         $streamToMultiple = $streamToS3 && ($this->differentialArchive || $captureDestinations->count() > 1);
         $archiveName = str($this->backup->targetType())->lower().'-'.str($this->backup->targetName())->slug().'-'.Carbon::now()->timestamp;
-        $backupLocation = $backupDirectory.'/'.$archiveName.($streamToMultiple || $period !== null ? '-'.$this->execution->uuid : '').'.tar.gz';
+        if ($streamToMultiple || $period !== null) {
+            $archiveName .= '-'.$this->execution->uuid;
+        }
+        if ($base) {
+            $archiveName .= '-from-'.$base->uuid;
+        }
+        $backupLocation = $backupDirectory.'/'.$archiveName.'.tar.gz';
         $this->execution->update(['filename' => $backupLocation]);
         $streamPaths = [];
         foreach ($destinations as $s3) {
@@ -160,11 +168,13 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 $replica += [
                     's3_uploaded' => false,
                     's3_storage_deleted' => true,
-                    'message' => 'The full archive is required at this destination before a differential backup can be stored.',
+                    'message' => $eligible->contains('id', $s3->id)
+                        ? 'The full archive is required at this destination before a differential backup can be stored.'
+                        : 'This destination does not support direct archive streaming.',
                 ];
             } elseif ($streamToMultiple) {
                 // Storage aliases may address the same bucket, so each copy needs its own key.
-                $streamPaths[$s3->id] = $backupDirectory.'/'.$archiveName.'-'.$this->execution->uuid.'-'.$s3->id.'.tar.gz';
+                $streamPaths[$s3->id] = $backupDirectory.'/'.$archiveName.'-'.$s3->id.'.tar.gz';
                 $replica['object_path'] = $streamPaths[$s3->id];
             }
             $this->execution->s3Replicas()->create($replica);
@@ -172,6 +182,10 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         BackupCreated::dispatch($team->id);
 
         try {
+            if ($directOnly && ! $streamToS3) {
+                throw new \RuntimeException('Remote-only differential backups require at least one destination that supports direct archive streaming.');
+            }
+
             $source = $this->backup->sourcePath();
             $containerName = 'volume-backup-'.$this->execution->uuid;
             $image = coolifyHelperImage().':'.getHelperVersion();
@@ -232,7 +246,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                     $verifySourceCommand,
                     $streamToS3 ? null : 'mkdir -p '.escapeshellarg($backupDirectory),
                     $archiveCommand,
-                ]), $server, timeout: $captureTimeout, disableMultiplexing: true, maxAttempts: $streamToMultiple ? 1 : null);
+                ]), $server, timeout: $captureTimeout, disableMultiplexing: true, maxAttempts: $streamToMultiple || $this->differentialArchive ? 1 : null);
             } finally {
                 if ($streamToS3) {
                     instant_remote_process(['docker rm -f '.escapeshellarg($containerName).' >/dev/null 2>&1 || true'], $server, throwError: false, disableMultiplexing: true);
@@ -651,11 +665,12 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 }
             }
 
-            $recoveredArchive = $execution->backup_mode === ScheduledVolumeBackup::MODE_FULL
-                && ! $execution->stop_recovery_pending
+            $successfulArchive = $execution->backup_mode === ScheduledVolumeBackup::MODE_FULL
+                && ! $execution->stop_recovery_pending && $execution->hasLiveS3Copies();
+            $recoveredArchive = $successfulArchive
                 && $execution->s3Replicas()->whereNotNull('object_path')->where('s3_uploaded', true)->where('s3_storage_deleted', false)->exists();
             $execution->update([
-                'status' => ($execution->hasUsablePrimarySnapshot() || $recoveredArchive) ? 'success' : 'failed',
+                'status' => ($execution->hasUsablePrimarySnapshot() || $successfulArchive) ? 'success' : 'failed',
                 'message' => $this->redact($failureMessage.$recoveryError),
                 'finished_at' => $execution->finished_at ?? now(),
                 'filename' => $filename,
@@ -698,6 +713,11 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             $commands[] = 'install -m 666 '.escapeshellarg(VolumeArchiveBaseline::file($base)).' '.escapeshellarg($directory.'/archive.snar');
         }
         instant_remote_process($commands, $server, timeout: 10, disableMultiplexing: true, maxAttempts: 1);
+    }
+
+    private function supportsS3Streaming(S3Storage $storage): bool
+    {
+        return $storage->isS3() && ! $storage->usesCurlTransfer();
     }
 
     private function archiveStateSetup(string $directory): string
@@ -1047,6 +1067,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             ->where('stop_recovery_pending', false)
             ->where('s3_cleanup_pending', false)
             ->withoutLiveS3Copies()
+            ->withoutRetainedDifferentials()
             ->delete();
     }
 }
