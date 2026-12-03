@@ -382,6 +382,29 @@ class S3Storage extends BaseModel
         return (int) (parse_url((string) $this->endpoint, PHP_URL_PORT) ?: $this->storageType()->defaultPort());
     }
 
+    public function sharesBackupLocationWith(self $other): bool
+    {
+        return $this->backupLocation() === $other->backupLocation();
+    }
+
+    private function backupLocation(): array
+    {
+        $parts = parse_url((string) $this->endpoint) ?: [];
+        $scheme = strtolower($parts['scheme'] ?? '');
+        $type = $this->storageType();
+        $port = $parts['port'] ?? match ($scheme) {
+            'http' => 80,
+            'https' => 443,
+            default => $type->defaultPort(),
+        };
+        $path = in_array($type, [BackupStorageType::Sftp, BackupStorageType::Ftps], true)
+            ? $this->basePath()
+            : rtrim($parts['path'] ?? '', '/');
+
+        return [$type, $scheme, strtolower($parts['host'] ?? ''), $port, $path, $parts['query'] ?? '',
+            $this->isS3() ? $this->bucket : $this->key];
+    }
+
     /**
      * The path of a backup file in the storage, as rclone reads it. The file keeps its full local path, as the S3 object
      * key does, below the base path (SFTP, FTPS) or the base URL (WebDAV).

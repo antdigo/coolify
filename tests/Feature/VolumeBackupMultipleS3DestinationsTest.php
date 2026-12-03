@@ -785,9 +785,10 @@ it('cleans an interrupted upload from every destination whose copy did not finis
         ->and($withoutStorage->fresh()->s3_storage_deleted)->toBeTrue();
 });
 
-it('keeps an uploaded legacy object when an interrupted delivery shares its key', function () {
+it('keeps an uploaded legacy object when an interrupted delivery shares its key', function (string $type, string $endpoint, string $alias) {
     [$backup, $first, $second] = createMultiDestinationVolumeBackup();
-    $second->update(['bucket' => $first->bucket, 'endpoint' => $first->endpoint]);
+    $first->update(['type' => $type, 'endpoint' => $endpoint]);
+    $second->update(['type' => $type, 'endpoint' => $alias, 'bucket' => $first->bucket, 'key' => $first->key]);
     $execution = $backup->executions()->create([
         'status' => 'success', 'filename' => '/data/coolify/backups/legacy.tar.gz', 's3_cleanup_pending' => true,
     ]);
@@ -795,13 +796,20 @@ it('keeps an uploaded legacy object when an interrupted delivery shares its key'
     $interrupted = $execution->s3Replicas()->create(['s3_storage_id' => $second->id, 's3_uploaded' => false]);
     $disk = fakeMultiDestinationS3Disks();
 
+    expect($execution->archivePathForDeletion($interrupted))->toBeNull();
     VolumeBackupRecoveryJob::cleanupS3Upload($execution);
 
     $disk->shouldNotHaveReceived('delete');
     expect($execution->refresh()->s3_cleanup_pending)->toBeFalse()
         ->and($uploaded->refresh()->s3_storage_deleted)->toBeFalse()
         ->and($interrupted->refresh()->s3_storage_deleted)->toBeTrue();
-});
+})->with([
+    'identical S3 endpoints' => ['s3', 'https://s3.example.com', 'https://s3.example.com'],
+    'S3 hostname and default port' => ['s3', 'https://s3.example.com', 'https://S3.EXAMPLE.COM:443/'],
+    'WebDAV' => ['webdav', 'https://example.com/dav', 'https://EXAMPLE.com:443/dav/'],
+    'SFTP' => ['sftp', 'sftp://example.com/home/backup', 'sftp://EXAMPLE.com:22/home/backup/'],
+    'FTPS' => ['ftps', 'ftps://example.com/backup', 'ftps://example.com:21/backup/'],
+]);
 
 it('keeps the cleanup pending when one destination cannot delete the partial upload', function () {
     [$backup, $first, $second] = createMultiDestinationVolumeBackup();

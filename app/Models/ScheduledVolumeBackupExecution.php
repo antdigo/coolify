@@ -75,16 +75,14 @@ class ScheduledVolumeBackupExecution extends BaseModel
     public function archivePathForDeletion(VolumeBackupS3Replica $replica): ?string
     {
         $storage = $replica->s3;
-        if ($this->archive_streamed !== null || $replica->object_path !== null || ! $storage?->isS3()) {
+        if ($this->archive_streamed !== null || $replica->object_path !== null || ! $storage) {
             return $replica->object_path ?? $this->filename;
         }
 
-        // Older staged uploads can have several receipts for one object in the same bucket.
+        // Older staged uploads can have several receipts for one object at the same storage location.
         $shared = $this->s3Replicas()->whereKeyNot($replica->id)->whereNull('object_path')
-            ->where('s3_uploaded', true)->where('s3_storage_deleted', false)
-            ->whereHas('s3', fn (Builder $query) => $query->s3Only()
-                ->where('bucket', $storage->bucket)->whereRaw("rtrim(endpoint, '/') = ?", [rtrim((string) $storage->endpoint, '/')]))
-            ->exists();
+            ->where('s3_uploaded', true)->where('s3_storage_deleted', false)->with('s3')->get()
+            ->contains(fn (VolumeBackupS3Replica $other) => $other->s3 && $storage->sharesBackupLocationWith($other->s3));
 
         return $shared ? null : $this->filename;
     }
