@@ -265,6 +265,7 @@ class VolumeBackupsController extends Controller
             $hasList = $request->has('s3_storage_uuids');
             $uuids = collect($hasList ? $request->input('s3_storage_uuids') : [$request->input('s3_storage_uuid')])->filter()->unique()->values();
             $primaryUuid = $request->input('s3_storage_uuid') ?? $uuids->first();
+            $pausedRemoteOnly = $incremental && ! $request->boolean('enabled', true) && $request->boolean('disable_local_backup');
 
             $s3Storages = S3Storage::query()
                 ->where('team_id', $teamId)
@@ -277,7 +278,7 @@ class VolumeBackupsController extends Controller
 
             if ($hasList && filled($primaryUuid) && ! $uuids->contains($primaryUuid)) {
                 $errors->add('s3_storage_uuid', 'The s3_storage_uuid must be one of the s3_storage_uuids.');
-            } elseif ($uuids->isEmpty() || $s3Storages->count() !== $uuids->count()) {
+            } elseif (($uuids->isEmpty() && ! $pausedRemoteOnly) || $s3Storages->count() !== $uuids->count()) {
                 $errors->add($hasList ? 's3_storage_uuids' : 's3_storage_uuid', $incremental
                     ? 'Select compatible remote storages owned by your team.'
                     : 'Select a usable S3 storage owned by your team.');

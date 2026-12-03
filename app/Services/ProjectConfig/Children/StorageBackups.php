@@ -226,7 +226,8 @@ class StorageBackups implements ChildRecords
                 $errors[] = new ConfigError("{$path}.disable_local_backup", 'Local backups can only be disabled when S3 backups are enabled.');
             }
             $storages = (array) ($entry['s3_storage'] ?? []);
-            if ($saveS3 && $storages === []) {
+            $pausedRemoteOnly = $incremental && ($entry['enabled'] ?? true) === false && ($entry['disable_local_backup'] ?? false);
+            if ($saveS3 && $storages === [] && ! $pausedRemoteOnly) {
                 $errors[] = new ConfigError("{$path}.s3_storage", 'Name an S3 storage when save_s3 is true.');
             }
             foreach ($storages as $name) {

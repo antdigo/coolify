@@ -113,7 +113,7 @@ class PruneVolumeBackups
             foreach ($location->where('execution.backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL)->groupBy('execution.repository_path') as $path => $repository) {
                 try {
                     $this->pruneRepository($runner, $server, $storage, $path, $password, $name, $deadline,
-                        $repository, $expired->pluck('execution')->keyBy('id'), $executionId, $backup->uuid);
+                        $repository, $expired->pluck('execution')->keyBy('id'), $executionId, $backup->uuid, $destinationIds);
                 } catch (Throwable $exception) {
                     $errors[] = $exception->getMessage();
                 }
@@ -208,14 +208,36 @@ class PruneVolumeBackups
 
     private function pruneRepository(
         RunIncrementalVolumeBackup $runner, Server $server, ?S3Storage $storage, string $path, string $password,
-        string $name, int $deadline, Collection $repository, Collection $expired, ?int $executionId, string $scheduleUuid,
+        string $name, int $deadline, Collection $repository, Collection $expired, ?int $executionId, string $scheduleUuid, array $destinationIds,
     ): void {
-        $toForget = $repository->filter(fn (array $copy) => $expired->has($copy['execution']->id));
+        $selected = $repository->when($executionId !== null, fn ($copies) => $copies->where('execution.id', $executionId));
+        $unfinished = $selected->filter(fn (array $copy) => $copy['replica']?->prune_pending && ! $copy['replica']->snapshot_id && $copy['execution']->snapshot_id);
+        // Selected mirrors can reuse already transferred data when the same delivery is retried.
+        $retryable = $unfinished->filter(fn (array $copy) => ! $copy['replica']->s3_storage_deleted
+            && in_array($copy['replica']->s3_storage_id, $destinationIds, true) && $copy['execution']->hasCompletePrimarySnapshot());
+        $selected = $selected->except($retryable->keys()->all());
+        $abandoned = $unfinished->except($retryable->keys()->all());
+        if ($abandoned->isNotEmpty() && ! $runner->mirrorHasBackupData($server, $storage, $path, $name, $deadline)) {
+            foreach ($abandoned as $copy) {
+                $copy['replica']->update(['s3_storage_deleted' => true, 'prune_pending' => false]);
+            }
+        }
+        $abandoned = $abandoned->where('replica.s3_storage_deleted', false);
+        $toForget = $selected->filter(fn (array $copy) => $expired->has($copy['execution']->id))->union($abandoned);
         if ($toForget->isNotEmpty()) {
             $snapshotId = fn (array $copy) => $copy['replica']?->snapshot_id ?? $copy['execution']->snapshot_id;
             $kept = $repository->except($toForget->keys()->all())
                 ->reject(fn (array $copy) => $copy['replica']?->s3_storage_deleted ?? $copy['execution']->local_storage_deleted);
-            $ids = $toForget->map($snapshotId)->diff($kept->map($snapshotId))->unique()->values()->all();
+            $ids = $toForget->map($snapshotId)->diff($kept->map($snapshotId))->unique()->values();
+            if ($abandoned->isNotEmpty() && $ids->isNotEmpty()) {
+                // Unlimited retention need not load live siblings. Check their canonical IDs before deleting an unconfirmed copy.
+                $referenced = VolumeBackupS3Replica::query()->where('s3_storage_id', $storage->id)->where('s3_storage_deleted', false)
+                    ->whereNotIn('id', $toForget->pluck('replica.id'))->whereIn('snapshot_id', $ids)
+                    ->whereHas('execution', fn ($query) => $query->where('repository_path', $path))
+                    ->pluck('snapshot_id');
+                $ids = $ids->diff($referenced);
+            }
+            $ids = $ids->values()->all();
             if ($ids !== []) {
                 $runner->forget($server, $storage, $path, $password, $name, $deadline, $ids);
             }
@@ -232,8 +254,7 @@ class PruneVolumeBackups
             });
         }
 
-        $pending = $repository->when($executionId !== null, fn ($copies) => $copies->where('execution.id', $executionId))
-            ->filter(fn (array $copy) => $copy['replica']?->prune_pending ?? $copy['execution']->local_prune_pending);
+        $pending = $selected->filter(fn (array $copy) => $copy['replica']?->prune_pending ?? $copy['execution']->local_prune_pending);
         if ($pending->isEmpty()) {
             return;
         }

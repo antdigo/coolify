@@ -545,6 +545,9 @@ it('requires a new destination or an explicit local schedule when the last remot
     ])->assertCreated();
     $this->s3Storage->delete();
 
+    $this->withHeaders($this->headers)->putJson($path, [
+        ...$schedule, 'enabled' => false, 'save_s3' => true, 'disable_local_backup' => true, 'retention_amount_s3' => 3,
+    ])->assertOk()->assertJsonPath('enabled', false)->assertJsonPath('retention_amount_s3', 3);
     $this->withHeaders($this->headers)->postJson($path.'/run')->assertUnprocessable();
     $this->withHeaders($this->headers)->putJson($path, [...$schedule, 'enabled' => true])
         ->assertUnprocessable()->assertJsonValidationErrors('save_s3');

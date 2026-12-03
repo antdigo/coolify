@@ -15,6 +15,8 @@ Choose destinations as for other backups. Local-only schedules write to the serv
 
 Removing the last destination of a remote-only incremental schedule pauses it. To run it again, select a destination or explicitly enable local backups. Removing a failed destination also releases the primary snapshot for normal retention. Copies already delivered to that destination keep their recorded history.
 
+A mirror needs list, read and write access within the repository prefix. Coolify also needs delete access to enforce retention there. For mirrors managed by an object lifecycle, set the remote count and age limits to zero and choose a repository period shorter than the object lifetime. These remote limits apply to all remote destinations on the schedule.
+
 The helper mounts the source read-only. Keeping containers running allows files to change during a capture. Coolify flags a snapshot if restic reports unreadable files. Use a separate database backup for live database consistency.
 
 ## Recovery

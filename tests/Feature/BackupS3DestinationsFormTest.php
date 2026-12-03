@@ -433,6 +433,7 @@ it('requires explicit reconfiguration after deleting the last remote-only snapsh
         ->and($backup->disable_local_backup)->toBeTrue();
     $component = Livewire::test(VolumeBackups::class, ['storage' => $this->volume, 'resource' => $this->application])
         ->assertSet('s3StorageIds', [])
+        ->set('retentionAmountS3', 3)->call('save')->assertHasNoErrors()
         ->call('toggleEnabled')->assertHasErrors('s3StorageIds')
         ->call('backupNow')->assertHasErrors('s3StorageIds');
     expect($backup->fresh()->enabled)->toBeFalse();

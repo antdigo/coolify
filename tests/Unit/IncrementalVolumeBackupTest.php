@@ -1,17 +1,28 @@
 <?php
 
 use App\Actions\Shared\RunIncrementalVolumeBackup;
+use App\Models\InstanceSettings;
 use App\Models\PrivateKey;
 use App\Models\S3Storage;
 use App\Models\Server;
 use App\Models\Team;
+use App\Rules\SafeWebhookUrl;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Process\PendingProcess;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Storage;
+use Symfony\Component\Process\Process as ShellProcess;
 use Tests\TestCase;
 
 uses(TestCase::class, RefreshDatabase::class);
+
+beforeEach(fn () => SafeWebhookUrl::resolveHostsUsing(fn (string $host) => match ($host) {
+    'storage.example', 'target.example' => ['8.8.8.8'],
+    'backups.storage.example' => ['8.8.4.4'],
+    default => [],
+}));
+
+afterEach(fn () => SafeWebhookUrl::resolveHostsUsing(null));
 
 function incrementalRunnerServer(): Server
 {
@@ -90,6 +101,20 @@ it('uses the same schedule and execution tag to clean up an interrupted capture'
     Process::assertRan(fn (PendingProcess $process) => preg_match('/forget.*?--host.*?schedule.*?--tag.*?volume-backup-interrupted.*?--unsafe-allow-remove-all/s', $process->command));
 });
 
+it('recognizes mirrors with no backup data after an interrupted initialization', function (int $exitCode, string $directories, bool $hasData) {
+    $server = incrementalRunnerServer();
+    $storage = new S3Storage(['endpoint' => 'https://storage.example', 'bucket' => 'backup', 'key' => 'backup', 'secret' => 'secret']);
+    Process::fake(fn () => Process::result(output: $directories, exitCode: $exitCode));
+
+    expect((new RunIncrementalVolumeBackup)->mirrorHasBackupData($server, $storage, incrementalRunnerPath(), 'helper', time() + 60))->toBe($hasData);
+    Process::assertRan(fn (PendingProcess $process) => str_contains($process->command, 'lsf') && str_contains($process->command, '--dirs-only')
+        && str_contains($process->command, 'storage.example=8.8.8.8')
+        && str_contains($process->input, 'RCLONE_CONFIG_STORAGE_NO_HEAD_OBJECT=true'));
+})->with([
+    'never created' => [3, '', false], 'config and keys only' => [0, "keys/\n", false],
+    'interrupted pack transfer' => [0, "data/\nkeys/\n", true], 'published snapshot' => [0, "snapshots/\n", true],
+]);
+
 it('mirrors a local repository read-only and publishes the requested snapshot last', function () {
     $server = incrementalRunnerServer();
     $storage = new S3Storage(['type' => 'webdav', 'endpoint' => 'https://storage.example/dav', 'key' => 'backup', 'secret' => 'private-password']);
@@ -122,7 +147,8 @@ it('opens SFTP and FTPS primaries through rclone with their configured root and 
     Process::assertRan(fn (PendingProcess $process) => str_contains($process->command, '--volumes-from')
         && ! str_contains($process->command, 'private-password')
         && str_contains($process->input, 'RESTIC_REPOSITORY=rclone:storage:/root/'.incrementalRunnerPath())
-        && str_contains($process->input, $config));
+        && str_contains($process->input, $config)
+        && str_contains($process->command, 'storage.example=8.8.8.8'));
 })->with([
     'pinned SFTP' => ['sftp', 'RCLONE_CONFIG_STORAGE_HOST_KEYS=ssh-ed25519 AAAAC3'],
     'explicit FTPS' => ['ftps', 'RCLONE_CONFIG_STORAGE_EXPLICIT_TLS=true'],
@@ -136,6 +162,8 @@ it('applies skipped TLS verification only to the configured endpoint in a mixed 
     (new RunIncrementalVolumeBackup)->copy($server, $source, $destination, incrementalRunnerPath(), 'helper', time() + 60, str_repeat('b', 64), 'repository-secret');
 
     Process::assertRan(fn (PendingProcess $process) => str_contains($process->command, 'source,override.no_check_certificate=true:backup/')
+        && str_contains($process->command, 'target.example=8.8.8.8')
+        && str_contains($process->command, 'storage.example=8.8.8.8')
         && ! str_contains($process->input, 'destination,override')
         && ! str_contains($process->input, 'RCLONE_NO_CHECK_CERTIFICATE')
         && str_contains($process->input, 'RCLONE_CONFIG_SOURCE_ENDPOINT=https://storage.example/s3'));
@@ -157,5 +185,67 @@ it('uses the saved virtual-hosted addressing style on native S3', function () {
     Process::fake();
     (new RunIncrementalVolumeBackup)->initialize($server, $storage, incrementalRunnerPath(), 'repository-secret', 'helper', time() + 60);
 
-    Process::assertRan(fn (PendingProcess $process) => str_contains($process->command, 's3.bucket-lookup=dns'));
+    Process::assertRan(fn (PendingProcess $process) => str_contains($process->command, 's3.bucket-lookup=dns')
+        && str_contains($process->command, 'storage.example=8.8.8.8')
+        && str_contains($process->command, 'backups.storage.example=8.8.4.4')
+        && str_contains($process->input, 'RESTIC_REPOSITORY=s3:https://storage.example/'));
+});
+
+it('requires a permitted IP for the S3 bucket hostname before remote maintenance', function () {
+    $server = incrementalRunnerServer();
+    SafeWebhookUrl::resolveHostsUsing(fn (string $host) => $host === 'storage.example' ? ['8.8.8.8'] : ['10.0.0.4']);
+    $storage = new S3Storage(['endpoint' => 'https://storage.example', 'bucket' => 'backups', 'use_path_style_endpoint' => false]);
+    Process::fake();
+    expect(fn () => (new RunIncrementalVolumeBackup)->prune($server, $storage, incrementalRunnerPath(), 'password', 'helper', time() + 60))
+        ->toThrow(RuntimeException::class, 'unsafe IP');
+    Process::assertNothingRan();
+});
+
+it('pins an administrator-allowed private endpoint when capturing', function () {
+    $server = incrementalRunnerServer();
+    InstanceSettings::unguarded(fn () => InstanceSettings::query()->updateOrCreate(['id' => 0], ['webhook_allowed_internal_hosts' => ['storage.example']]));
+    SafeWebhookUrl::resolveHostsUsing(fn () => ['10.0.0.4']);
+    $storage = new S3Storage(['endpoint' => 'https://storage.example', 'bucket' => 'backups', 'key' => 'backup', 'secret' => 'private']);
+    Process::fake(fn () => Process::result(json_encode(['message_type' => 'summary', 'snapshot_id' => str_repeat('a', 64)])));
+
+    (new RunIncrementalVolumeBackup)->capture($server, $storage, incrementalRunnerPath(), 'password', 'helper', time() + 60, 'data', 'true', 'schedule', fn ($command) => $command);
+
+    Process::assertRan(fn (PendingProcess $process) => str_contains($process->command, 'storage.example=10.0.0.4'));
+});
+
+it('mounts a development bind path containing Docker CSV and POSIX punctuation', function () {
+    $server = incrementalRunnerServer();
+    $server->ip = Server::DEV_TESTING_HOST_IP;
+    config(['app.env' => 'local', 'constants.coolify.dev_data_volume' => 'runner_test']);
+    $source = '/data/coolify/media,archive:"backup"';
+    $mount = dockerReadOnlyFileMountOption(devHostDockerPath($server, $source), '/volume');
+    $argument = ShellProcess::fromShellCommandline('set -- '.$mount.'; printf %s "$2"')->mustRun()->getOutput();
+    expect(str_getcsv($argument, escape: ''))->toBe(['type=bind', 'source=/var/lib/docker/volumes/runner_test/_data/media,archive:"backup"', 'target=/volume', 'readonly']);
+
+    Process::fake(fn () => Process::result(json_encode(['message_type' => 'summary', 'snapshot_id' => str_repeat('a', 64)])));
+    (new RunIncrementalVolumeBackup)->capture($server, null, incrementalRunnerPath(), 'password', 'helper', time() + 60, $source, 'true', 'schedule', fn ($command) => $command);
+    Process::assertRan(fn (PendingProcess $process) => str_contains($process->command, 'source=/var/lib/docker/volumes/runner_test/_data/media,archive:""backup""'));
+});
+
+it('allows a symlinked backup root and rejects source overlap or a symlink below the root before creating a repository', function () {
+    $fixture = Storage::fake('repository-preflight');
+    $temp = $fixture->path('');
+    $fixture->makeDirectory('store/backups');
+    $fixture->makeDirectory('source');
+    symlink($temp.'store/backups', $temp.'root');
+    $server = new Server(['user' => 'root']);
+    $preflight = new ReflectionMethod(RunIncrementalVolumeBackup::class, 'localRepository');
+    $run = function (string $source) use ($server, $preflight, $temp) {
+        [, $command] = $preflight->invoke(new RunIncrementalVolumeBackup, $server, '/'.incrementalRunnerPath(), $source, true);
+
+        return ShellProcess::fromShellCommandline(str_replace(backup_dir(), rtrim($temp, '/').'/root', $command))->run();
+    };
+
+    expect($run($temp.'store'))->not->toBe(0);
+    $fixture->assertMissing('store/backups/volumes');
+    symlink($temp.'source', $temp.'store/backups/volumes');
+    expect($run($temp.'source'))->not->toBe(0);
+    unlink($temp.'store/backups/volumes');
+    expect($run($temp.'source'))->toBe(0);
+    expect(is_dir($temp.'root/'.substr(incrementalRunnerPath(), strlen(ltrim(backup_dir(), '/')) + 1)))->toBeTrue();
 });

@@ -67,15 +67,20 @@ class ScheduledVolumeBackupExecution extends BaseModel
 
     public function hasUsablePrimarySnapshot(): bool
     {
-        if ($this->backup_mode !== ScheduledVolumeBackup::MODE_INCREMENTAL || $this->source_incomplete
-            || blank($this->snapshot_id) || $this->stop_recovery_pending) {
+        return ! $this->stop_recovery_pending && $this->hasCompletePrimarySnapshot();
+    }
+
+    public function hasCompletePrimarySnapshot(): bool
+    {
+        if ($this->backup_mode !== ScheduledVolumeBackup::MODE_INCREMENTAL || $this->source_incomplete || blank($this->snapshot_id)) {
             return false;
         }
         if ($this->local_repository) {
             return ! $this->local_storage_deleted;
         }
 
-        return $this->s3_storage_id !== null && $this->s3Replicas->contains(fn (VolumeBackupS3Replica $replica): bool => $replica->s3_storage_id === $this->s3_storage_id && $replica->s3_uploaded === true && ! $replica->s3_storage_deleted);
+        return $this->s3_storage_id !== null && $this->s3Replicas->contains(fn (VolumeBackupS3Replica $replica): bool => $replica->s3_storage_id === $this->s3_storage_id
+            && $replica->snapshot_id === $this->snapshot_id && $replica->s3_uploaded === true && ! $replica->s3_storage_deleted);
     }
 
     public function canRetryDelivery(): bool

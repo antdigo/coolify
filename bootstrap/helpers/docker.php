@@ -554,7 +554,10 @@ function dockerRemoveCommand(string $container): string
  */
 function dockerReadOnlyFileMountOption(string $source, string $target): string
 {
-    return '--mount '.escapeshellarg("type=bind,source={$source},target={$target},readonly");
+    // Docker parses --mount as a CSV record after the shell has passed it a single argument.
+    $field = fn (string $value): string => strpbrk($value, ',"') === false ? $value : '"'.str_replace('"', '""', $value).'"';
+
+    return '--mount '.escapeshellarg('type=bind,'.$field('source='.$source).','.$field('target='.$target).',readonly');
 }
 
 /**

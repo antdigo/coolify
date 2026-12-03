@@ -5,7 +5,10 @@ namespace App\Actions\Shared;
 use App\Helpers\SshMultiplexingHelper;
 use App\Models\S3Storage;
 use App\Models\Server;
+use App\Rules\SafeWebhookUrl;
 use App\Services\RcloneTransfer;
+use App\Support\ValidationPatterns;
+use GuzzleHttp\Psr7\Uri;
 use Illuminate\Contracts\Process\ProcessResult;
 use RuntimeException;
 
@@ -99,6 +102,7 @@ class RunIncrementalVolumeBackup
             $env += $this->rcloneCredentials('source', $primary);
             $source = $this->rclonePath('source', $primary, $path);
         }
+        $mount .= $this->endpointHostOptions($primary, $destination);
         $target = $this->rclonePath('destination', $destination, $path);
         // All mirror operands are directories. A restricted S3 identity may get 403 probing a prefix as an object.
         if ($destination->isS3()) {
@@ -183,6 +187,25 @@ class RunIncrementalVolumeBackup
         return $remote.($storage->skip_tls_verification ? ',override.no_check_certificate=true' : '').':'.$storage->bucket.'/'.$path;
     }
 
+    public function mirrorHasBackupData(Server $server, S3Storage $storage, string $path, string $name, int $deadline): bool
+    {
+        self::validatePath($path, allowLegacy: true);
+        $env = $this->rcloneCredentials('storage', $storage);
+        if ($storage->isS3()) {
+            $env['RCLONE_CONFIG_STORAGE_NO_HEAD_OBJECT'] = 'true';
+        }
+        // Copy can fail before the repository has a config or usable keys. Inspect the root without opening or creating it.
+        $listing = $this->runContainer($server, $name, $deadline, $env, RcloneTransfer::image(), [
+            'rclone', '--config=/dev/null', '--s3-no-check-bucket', 'lsf', '--dirs-only', $this->rclonePath('storage', $storage, $path),
+        ], $this->endpointHostOptions($storage), '');
+        if ($listing->exitCode() === 3) { // rclone's directory-not-found exit code
+            return false;
+        }
+        $this->requireSuccess($listing);
+
+        return array_intersect(['data/', 'index/', 'snapshots/'], explode("\n", trim($listing->output()))) !== [];
+    }
+
     public function forget(
         Server $server, ?S3Storage $storage, string $path, string $password, string $name, int $deadline, array $ids,
     ): void {
@@ -241,6 +264,7 @@ class RunIncrementalVolumeBackup
             $env['RCLONE_CONFIG'] = '/dev/null';
         }
 
+        $mount .= $this->endpointHostOptions($storage);
         if ($capture) {
             $mount .= str_starts_with($source, '/')
                 ? ' '.dockerReadOnlyFileMountOption(devHostDockerPath($server, $source), '/volume')
@@ -322,10 +346,41 @@ class RunIncrementalVolumeBackup
         return $result;
     }
 
+    /** Pin the validated addresses inside the helper while keeping the original TLS and SSH hostnames. */
+    private function endpointHostOptions(?S3Storage ...$storages): string
+    {
+        $hosts = [];
+        foreach (array_filter($storages) as $storage) {
+            $endpoint = (string) $storage->endpoint;
+            $endpoints = [$endpoint];
+            if ($storage->isS3() && ! $storage->usesPathStyleEndpoint()) {
+                if (! ValidationPatterns::isValidS3BucketName((string) $storage->bucket)) {
+                    throw new RuntimeException('Invalid S3 bucket name.');
+                }
+                $uri = new Uri($endpoint);
+                $endpoints[] = (string) $uri->withHost($storage->bucket.'.'.$uri->getHost());
+            }
+            foreach ($endpoints as $url) {
+                $ip = SafeWebhookUrl::pinnedAddress($url, $storage->storageType()->endpointSchemes(), $storage->trustedInternalHosts());
+                $host = strtolower(trim((string) parse_url($url, PHP_URL_HOST), '[]'));
+                if (! filter_var($host, FILTER_VALIDATE_IP)) {
+                    $hosts[$host] = $ip;
+                }
+            }
+        }
+
+        $options = '';
+        foreach ($hosts as $host => $ip) {
+            $options .= ' --add-host '.escapeshellarg($host.'='.$ip);
+        }
+
+        return $options;
+    }
+
     private function validateSource(string $source): void
     {
         if (str_starts_with($source, '/')) {
-            if (preg_match('~(?:^|/)(?:\.|\.\.)(?:/|$)|[,:\"\x00-\x1f\x7f]|//~', $source)) {
+            if (preg_match('~(?:^|/)(?:\.|\.\.)(?:/|$)|[\x00-\x1f\x7f]|//~', $source)) {
                 throw new RuntimeException('Invalid backup source path.');
             }
         } elseif (! preg_match('~^[a-zA-Z0-9][a-zA-Z0-9._-]*$~D', $source)) {
@@ -338,6 +393,7 @@ class RunIncrementalVolumeBackup
     {
         $sudo = $server->isNonRoot() ? 'sudo ' : '';
         $repo = escapeshellarg($repository);
+        $root = escapeshellarg(backup_dir());
         $check = '';
         if ($source !== null) {
             if (str_starts_with($source, '/')) {
@@ -358,19 +414,62 @@ class RunIncrementalVolumeBackup
         }
         $finish = $create ? 'umask 077; mkdir -p "$repo"' : 'test -d "$repo"';
 
-        // Check before creating anything. realpath alone cannot identify a bind alias of a repository ancestor.
+        // A bind mount can hide the repository's real parents from realpath and inode comparisons.
+        // On Linux, compare paths within their backing filesystem, including mounts nested inside the source.
+        $overlap = <<<'SH'
+            if [ -r /proc/self/mountinfo ] && [ -d "$source_path" ]; then
+                SOURCE=$(realpath "$source_path") REPO="$physical_repo" awk '
+                    function under(path, dir) { return path == dir || index(path, dir "/") == 1 }
+                    function normal(path) { return path == "/" ? "" : path }
+                    function decode(path) {
+                        gsub(/\\040/, " ", path); gsub(/\\011/, "\t", path); gsub(/\\012/, "\n", path)
+                        gsub(/\\134/, "\\\\", path); return normal(path)
+                    }
+                    function mountof(path) {
+                        while (!(path in device) && path != "") sub("/[^/]*$", "", path)
+                        return path
+                    }
+                    { mount = decode($5); device[mount] = $3; root[mount] = decode($4) }
+                    END {
+                        src = normal(ENVIRON["SOURCE"]); repo = normal(ENVIRON["REPO"])
+                        sm = mountof(src); rm = mountof(repo)
+                        if (!(sm in device) || !(rm in device)) exit 1
+                        backing = root[rm] substr(repo, length(rm) + 1)
+                        if (device[sm] == device[rm] && under(backing, root[sm] substr(src, length(sm) + 1))) exit 1
+                        for (m in device) if (under(m, src) && device[m] == device[rm] && under(backing, root[m])) exit 1
+                    }
+                ' /proc/self/mountinfo
+            fi
+            SH;
+
         $script = <<<SH
             set -eu
             repo={$repo}
             source_path=''
             {$check}
             ancestor="\$repo"
-            while [ "\$ancestor" != / ]; do
+            while [ "\$ancestor" != {$root} ]; do
                 [ ! -L "\$ancestor" ] || exit 1
-                if [ -n "\$source_path" ] && [ "\$source_path" -ef "\$ancestor" ]; then exit 1; fi
                 ancestor=\${ancestor%/*}
-                [ -n "\$ancestor" ] || ancestor=/
             done
+            if [ -n "\$source_path" ]; then
+                ancestor="\$repo"
+                while [ ! -d "\$ancestor" ]; do
+                    ancestor=\${ancestor%/*}
+                    [ -n "\$ancestor" ] || ancestor=/
+                done
+                suffix=\${repo#"\$ancestor"}
+                ancestor=\$(realpath "\$ancestor")
+                physical_repo="\$ancestor"
+                [ -z "\$suffix" ] || physical_repo="\${ancestor%/}/\${suffix#/}"
+                {$overlap}
+                while :; do
+                    [ ! "\$source_path" -ef "\$ancestor" ] || exit 1
+                    [ "\$ancestor" != / ] || break
+                    ancestor=\${ancestor%/*}
+                    [ -n "\$ancestor" ] || ancestor=/
+                done
+            fi
             {$finish}
             SH;
 

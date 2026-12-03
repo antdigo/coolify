@@ -515,7 +515,9 @@ class VolumeBackups extends Component
 
         if ($this->saveToS3) {
             $selectedStorages = $this->selectedS3Storages();
-            if ($selectedStorages->isEmpty()) {
+            $pausedRemoteOnly = ! $this->enabled && $this->disableLocalBackup && $this->fullBackupFrequency !== 'every_run'
+                && $this->s3StorageIds === [] && $this->backup?->missingRemoteDestination();
+            if ($selectedStorages->isEmpty() && ! $pausedRemoteOnly) {
                 $this->addError('s3StorageIds', 'Select at least one usable S3 storage owned by your team.');
 
                 return false;

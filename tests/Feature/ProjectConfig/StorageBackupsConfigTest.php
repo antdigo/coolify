@@ -316,6 +316,21 @@ it('round trips the incremental volume backup mode through Project Config', func
         ->toBe('monthly');
 });
 
+it('can reapply a paused remote-only schedule exported after its last destination was deleted', function () {
+    $store = storageBackupsS3($this->fx['team'], 'mirror');
+    $settings = ['frequency' => 'daily', 'backup_mode' => 'incremental', 'save_s3' => true, 'disable_local_backup' => true, 's3_storage' => 'mirror'];
+    $desired = storageBackupsApp(['storage_backups' => ['app-data' => $settings]]);
+    expect(storageBackupsApply($desired)->status->value)->toBe('applied');
+    $store->delete();
+
+    $exported = json_decode(json_encode(app(ConfigExporter::class)->export($this->fx['environment'])), true);
+    $entries = $exported['resources']['api']['storage_backups'];
+    expect($entries['app-data'])->toMatchArray(['enabled' => false, 'save_s3' => true, 'disable_local_backup' => true])
+        ->not->toHaveKey('s3_storage');
+    $plan = storageBackupsPlan(storageBackupsApp(['storage_backups' => $entries]));
+    expect($plan->errors)->toBe([])->and($plan->changes)->toBe([]);
+});
+
 it('rejects invalid Project Config incremental backup settings', function () {
     $other = storageBackupsS3($this->fx['team'], 'files');
     $other->forceFill(['type' => 'webdav', 'is_usable' => false])->save();

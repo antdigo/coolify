@@ -494,11 +494,12 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 if (! $replica->s3?->supportsIncrementalVolumeBackup() || $replica->s3->team_id !== $this->backup->team_id) {
                     throw new \RuntimeException('The backup destination is no longer available.');
                 }
+                $replica->update(['prune_pending' => true]);
                 $id = $runner->copy(
                     $server, $primary, $replica->s3, $execution->repository_path,
                     'volume-backup-'.$execution->uuid, $deadline, $execution->snapshot_id, $password,
                 );
-                $replica->update(['s3_uploaded' => true, 'snapshot_id' => $id, 'message' => null]);
+                $replica->update(['s3_uploaded' => true, 'snapshot_id' => $id, 'prune_pending' => false, 'message' => null]);
             } catch (Throwable $exception) {
                 $message = $this->redact($exception->getMessage());
                 $replica->update(['s3_uploaded' => false, 'message' => $message]);
