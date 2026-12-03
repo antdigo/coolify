@@ -106,7 +106,6 @@ class PruneVolumeBackups
 
         $runner = app(RunIncrementalVolumeBackup::class);
         $errors = [];
-        $removedArchiveStates = collect();
         $destinationIds = $executions->isNotEmpty() && ! $explicit ? ($backup->fresh()?->snapshotDestinationIds() ?? []) : [];
         foreach ($locations as $receipts) {
             $location = collect($receipts)->sortBy([['execution.created_at', 'desc'], ['execution.id', 'desc']])->values();
@@ -138,9 +137,6 @@ class PruneVolumeBackups
                         // A failed differential deletion must leave its full archive in place.
                         foreach ($archives->groupBy(fn (array $copy): int => (int) ($copy['execution']->archive_base_id === null))->sortKeys() as $sameType) {
                             $this->deleteArchives($server, $replica, $sameType, $explicit);
-                            $removedArchiveStates = $removedArchiveStates->merge($sameType->pluck('execution')
-                                ->filter(fn (ScheduledVolumeBackupExecution $execution): bool => $execution->archive_period !== null || $execution->archive_streamed)
-                                ->pluck('id'));
                         }
                     }
                     // The initial pass also resumes interrupted forget/prune operations.
@@ -157,11 +153,14 @@ class PruneVolumeBackups
             }
         }
 
-        if ($server && $removedArchiveStates->isNotEmpty()) {
-            $retired = $backup->executions()->whereKey($removedArchiveStates->unique()->all())
+        if ($server && ($local || $remote)) {
+            // Include rows left by an earlier cleanup failure before their execution history is removed.
+            $backup->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)->where('status', '!=', 'running')
+                ->when($executionId !== null, fn ($query) => $query->whereKey($executionId))
+                ->where(fn ($query) => $query->whereNotNull('archive_period')->orWhere('archive_streamed', true))
                 ->where('s3_cleanup_pending', false)->where('stop_recovery_pending', false)
-                ->where('local_storage_deleted', true)->withoutLiveS3Copies()->get();
-            VolumeBackupRecoveryJob::clearStreamState($retired, $server, removeBase: true);
+                ->where('local_storage_deleted', true)->withoutLiveS3Copies()->withoutRetainedDifferentials()
+                ->reorder()->chunkById(100, fn (Collection $retired) => VolumeBackupRecoveryJob::clearStreamState($retired, $server, removeBase: true, throwError: true));
         }
 
         if ($errors !== []) {

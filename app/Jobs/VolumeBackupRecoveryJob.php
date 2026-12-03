@@ -514,7 +514,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
     }
 
     /** @param  ScheduledVolumeBackupExecution|Collection<int, ScheduledVolumeBackupExecution>  $execution */
-    public static function clearStreamState(ScheduledVolumeBackupExecution|Collection $execution, Server $server, bool $removeBase = false): void
+    public static function clearStreamState(ScheduledVolumeBackupExecution|Collection $execution, Server $server, bool $removeBase = false, bool $throwError = false): void
     {
         $archives = $execution instanceof ScheduledVolumeBackupExecution ? [$execution] : $execution;
         $commands = [];
@@ -528,7 +528,8 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             $commands[] = 'rmdir '.escapeshellarg($directory).' 2>/dev/null || true';
         }
         if ($commands !== []) {
-            instant_remote_process($commands, $server, throwError: false, timeout: 10, disableMultiplexing: true, maxAttempts: 1);
+            $script = "set -e\n".implode("\n", $commands);
+            instant_remote_process(['sh -c '.escapeshellarg($script)], $server, $throwError, timeout: 10, disableMultiplexing: true, maxAttempts: 1);
         }
     }
 

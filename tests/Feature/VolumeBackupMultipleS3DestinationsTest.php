@@ -386,7 +386,7 @@ it('keeps a completed local archive when the worker stops during replica deliver
     Notification::assertSentTo($backup->team, BackupSuccess::class);
 });
 
-it('reconciles an interrupted staged upload before removing the complete archive', function (bool $committed) {
+it('reconciles an interrupted staged upload before removing the complete archive', function (bool $committed, bool $receipted) {
     [$backup, $storage] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     $storage->update(['endpoint' => 'https://8.8.8.8/storage/v1/s3']);
     $job = new VolumeBackupJob($backup);
@@ -397,12 +397,13 @@ it('reconciles an interrupted staged upload before removing the complete archive
     ]);
     $replica = $execution->s3Replicas()->create([
         's3_storage_id' => $storage->id, 'object_path' => '/data/coolify/backups/staged-copy.tar.gz',
+        's3_uploaded' => $receipted ? true : null,
     ]);
     $key = ltrim($replica->object_path, '/');
     $disk = fakeMultiDestinationS3Disks();
     $client = fakeMultiDestinationS3Client();
     $disk->shouldReceive('getClient')->andReturn($client);
-    $client->shouldReceive('listObjectsV2')->once()
+    $client->shouldReceive('listObjectsV2')->times($receipted ? 0 : 1)
         ->with(['Bucket' => $storage->bucket, 'Prefix' => $key, 'MaxKeys' => 1])
         ->andReturn(new Result($committed ? ['Contents' => [['Key' => $key, 'Size' => 128]]] : []));
     fakeRemoteProcesses([]);
@@ -414,7 +415,11 @@ it('reconciles an interrupted staged upload before removing the complete archive
         ->and($execution->filename)->toBe('/data/coolify/backups/staged.tar.gz')
         ->and($execution->local_storage_deleted)->toBe($committed)
         ->and($replica->refresh()->s3_uploaded)->toBe($committed);
-})->with(['committed' => true, 'missing' => false]);
+})->with([
+    'committed' => [true, false],
+    'receipt saved before the worker stopped' => [true, true],
+    'missing' => [false, false],
+]);
 
 it('finishes deferred staged delivery even if the local archive has already been removed', function (bool $removeLocally) {
     [$backup, $storage, , $server] = createMultiDestinationVolumeBackup(['disable_local_backup' => true, 'retention_amount_locally' => 1]);
@@ -1136,6 +1141,39 @@ it('clears leftover tar state when the last copies of an expired differential ar
         ->and($base->refresh()->local_storage_deleted)->toBeFalse();
     Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), '.streams/'.$old->uuid.'/archive.snar'));
     Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), '.streams/'.$base->uuid.'/archive.snar'));
+});
+
+it('retries retired tar state cleanup after the archive has already expired', function () {
+    [$backup, , , $server] = createMultiDestinationVolumeBackup([
+        'save_s3' => false, 'retention_amount_locally' => 1, 'retention_days_locally' => 0,
+    ]);
+    $base = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/base.tar.gz', 'archive_period' => 'weekly-test',
+    ]);
+    $old = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/expired.tar.gz',
+        'archive_period' => 'weekly-test', 'archive_base_id' => $base->id,
+    ]);
+    $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/latest.tar.gz',
+        'archive_period' => 'weekly-test', 'archive_base_id' => $base->id,
+    ]);
+    $state = '.streams/'.$old->uuid.'/archive.snar';
+    fakeRemoteProcesses([
+        '*'.$state.'*' => Process::result(errorOutput: 'SSH connection failed', exitCode: 255),
+        '*' => '',
+    ]);
+    $prune = app(PruneVolumeBackups::class);
+
+    expect(fn () => $prune->handle($backup, $server, 'volume-backup-test', time() + 30, includeSnapshots: false))
+        ->toThrow(RuntimeException::class, 'SSH connection failed');
+    expect($old->refresh()->local_storage_deleted)->toBeTrue();
+
+    fakeRemoteProcesses([]);
+    $prune->handle($backup, $server, 'volume-backup-test', time() + 30, includeSnapshots: false);
+
+    Process::assertRanTimes(fn ($process) => str_contains(remoteProcessScript($process), $state), 2);
+    Process::assertRanTimes(fn ($process) => str_contains(remoteProcessScript($process), $old->filename));
 });
 
 it('keeps the retiring full archive receipt while a replica may still commit', function () {
