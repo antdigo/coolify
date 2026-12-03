@@ -305,6 +305,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
                 try {
                     VolumeBackupRecoveryJob::cleanupS3Upload($this->execution);
+                    $s3CleanupPending = $this->execution->s3_cleanup_pending;
                 } catch (Throwable $cleanupException) {
                     $s3CleanupPending = true;
                     VolumeBackupRecoveryJob::dispatch($this->execution);

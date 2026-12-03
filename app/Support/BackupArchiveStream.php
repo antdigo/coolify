@@ -5,7 +5,7 @@ namespace App\Support;
 final class BackupArchiveStream
 {
     /** @param array<int, string> $uploads Commands consuming the archive on stdin and reporting stored bytes on stdout. */
-    public static function command(string $capture, array $uploads, ?string $state = null, int $writeTimeout = 30): string
+    public static function command(string $capture, array $uploads, ?string $state = null, int $writeTimeout = 30, int $commitTimeout = 120): string
     {
         $script = <<<'BASH'
             set -eo pipefail
@@ -18,7 +18,8 @@ final class BackupArchiveStream
             capture=$1
             state=$2
             write_timeout=$3
-            shift 3
+            commit_timeout=$4
+            shift 4
             ids=()
             pipes=()
             workers=()
@@ -48,6 +49,10 @@ final class BackupArchiveStream
                     sh -c "$upload" >"$work/$id.bytes" || status=$?
                     # Keep the pipe open after a failed upload so the other uploads still receive all bytes.
                     cat >/dev/null
+                    if [ "$status" -eq 0 ] && [ -n "$state" ] && read -r stored <"$work/$id.bytes" &&
+                        IFS= read -r expected <"$state" && [ "size=$stored" = "$expected" ]; then
+                        printf '%s=%s\n' "$id" "$stored" >>"$state"
+                    fi
                     exit "$status"
                 ) <"$pipe" &
                 workers+=("$!")
@@ -107,20 +112,28 @@ final class BackupArchiveStream
             done
             keepers=()
             receipts=()
+            timed_out=false
+            commit_deadline=$((SECONDS + commit_timeout))
             for index in "${!workers[@]}"; do
                 id=${ids[$index]}
-                if wait "${workers[$index]}"; then
+                pid=${workers[$index]}
+                while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$commit_deadline" ]; do
+                    sleep 0.2
+                done
+                if kill -0 "$pid" 2>/dev/null; then
+                    timed_out=true
+                    kill -KILL -- "-$pid" 2>/dev/null || true
+                fi
+                if wait "$pid" 2>/dev/null; then
                     read -r stored <"$work/$id.bytes" || stored=
                     if [ "$stored" = "$size" ]; then
                         receipts+=("$id=$size")
-                        if [ -n "$state" ]; then
-                            printf '%s=%s\n' "$id" "$size" >>"$state"
-                        fi
                     fi
                 fi
             done
             workers=()
-            if [ -n "$state" ]; then
+            # A server may finish committing after the uploader was killed. Leave its receipt open to reconciliation.
+            if [ -n "$state" ] && ! "$timed_out"; then
                 printf 'done=1\n' >>"$state"
             fi
 
@@ -130,7 +143,7 @@ final class BackupArchiveStream
             done
             BASH;
 
-        $arguments = [escapeshellarg($capture), escapeshellarg($state ?? ''), (string) max(1, $writeTimeout)];
+        $arguments = [escapeshellarg($capture), escapeshellarg($state ?? ''), (string) max(1, $writeTimeout), (string) max(1, $commitTimeout)];
         foreach ($uploads as $id => $command) {
             $arguments[] = (string) (int) $id;
             $arguments[] = escapeshellarg($command);

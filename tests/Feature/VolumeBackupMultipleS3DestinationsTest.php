@@ -166,6 +166,27 @@ it('keeps the usable copy when one direct recipient fails', function (bool $firs
         ->and($execution->s3Replicas()->where('s3_storage_id', $survived->id)->sole()->s3_uploaded)->toBeTrue();
 })->with([true, false]);
 
+it('keeps reconciliation pending when one streamed destination may still commit', function () {
+    [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $disk = fakeMultiDestinationS3Disks();
+    $client = Mockery::mock(S3Client::class);
+    $disk->shouldReceive('getClient')->andReturn($client);
+    $client->shouldReceive('listObjectsV2')->once()->withArgs(fn (array $query) => $query['Bucket'] === $second->bucket)
+        ->andReturn(new Result);
+    fakeRemoteProcesses([
+        '*relay_archive*' => "size=128\n{$first->id}=128",
+        '*cat */result*' => "size=128\ncaptured_at=100\nchecked_at=120\n{$first->id}=128",
+        '*' => '',
+    ]);
+
+    (new VolumeBackupJob($backup))->handle();
+
+    $execution = ScheduledVolumeBackupExecution::query()->sole();
+    expect($execution->status)->toBe('success')
+        ->and($execution->s3_cleanup_pending)->toBeTrue()
+        ->and($execution->s3Replicas()->where('s3_storage_id', $second->id)->sole()->s3_storage_deleted)->toBeFalse();
+});
+
 it('uses independent object keys for two storage records pointing at the same bucket', function () {
     [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     $second->update(['bucket' => $first->bucket, 'endpoint' => $first->endpoint]);

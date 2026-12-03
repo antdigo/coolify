@@ -70,3 +70,39 @@ it('drops a stalled recipient without losing bytes at a healthy recipient', func
     $successfulId = $stalledId === 11 ? 22 : 11;
     expect($process->getOutput())->toBe("size=2097152\n{$successfulId}=2097152\n");
 })->with([11, 22]);
+
+it('records a healthy upload while another recipient is still committing', function () {
+    $directory = sys_get_temp_dir().'/coolify-stream-test-'.bin2hex(random_bytes(6));
+    mkdir($directory);
+    $receipt = $directory.'/result';
+    $blocked = $directory.'/committing';
+    $slow = 'wc -c; touch '.escapeshellarg($blocked).'; sleep 20';
+    $process = Process::fromShellCommandline(BackupArchiveStream::command(
+        'printf archive', [11 => $slow, 22 => 'wc -c'], $receipt, commitTimeout: 4,
+    ), timeout: 8);
+
+    try {
+        $process->start();
+        $end = microtime(true) + 2;
+        do {
+            $results = is_file($receipt) ? BackupArchiveStream::results(file_get_contents($receipt)) : [];
+            if (is_file($blocked) && isset($results[22])) {
+                break;
+            }
+            usleep(20_000);
+        } while (microtime(true) < $end);
+
+        expect($process->isRunning())->toBeTrue()
+            ->and(is_file($blocked))->toBeTrue()
+            ->and($results)->toMatchArray(['size' => 7, 22 => 7]);
+        expect($process->wait())->toBe(0)
+            ->and($process->getOutput())->toBe("size=7\n22=7\n")
+            ->and(BackupArchiveStream::results(file_get_contents($receipt)))->not->toHaveKey('done');
+    } finally {
+        $process->stop();
+        foreach (glob($directory.'/*') as $file) {
+            unlink($file);
+        }
+        rmdir($directory);
+    }
+});
