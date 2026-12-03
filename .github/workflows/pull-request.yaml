@@ -54,7 +54,7 @@ jobs:
   publish:
     name: Publish image
     needs: build
-    if: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+    if: ${{ github.repository == 'coollabsio/coolify' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
     permissions:
       packages: write # push the image of the pull request to ghcr.io
     runs-on: ubuntu-26.04 # https://github.com/actions/runner-images
@@ -115,7 +115,7 @@ jobs:
           cat "$OUTPUT_FILE" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Comment the size on the pull request
-        if: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+        if: ${{ github.repository == 'coollabsio/coolify' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
         env:
           GH_TOKEN: ${{ github.token }}
           PULL_REQUEST: ${{ github.event.pull_request.number }}
