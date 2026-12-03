@@ -2,9 +2,13 @@
 
 namespace App\Jobs;
 
+use App\Models\ScheduledJobDelivery;
 use App\Models\ScheduledVolumeBackupExecution;
 use App\Models\Server;
+use App\Notifications\VolumeBackup\BackupFailed;
+use App\Notifications\VolumeBackup\BackupSuccess;
 use App\Notifications\VolumeBackup\RecoveryFailed;
+use App\Services\ScheduledJobDeliveryService;
 use App\Support\BackupArchiveStream;
 use Aws\S3\Exception\S3Exception;
 use Illuminate\Bus\Queueable;
@@ -115,6 +119,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         }
 
         self::recordSuccess($execution);
+        self::finishScheduledArchive($execution);
     }
 
     /**
@@ -169,6 +174,31 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             'recovery_error' => null,
             'recovery_needs_attention' => false,
         ]);
+    }
+
+    private static function finishScheduledArchive(ScheduledVolumeBackupExecution $execution): void
+    {
+        $complete = $execution->status === 'success';
+        if (! $execution->archive_streamed || (! $complete && $execution->hasPendingRecovery())) {
+            return;
+        }
+
+        $occurrence = ScheduledJobDelivery::query()->where('uuid', $execution->uuid)
+            ->where('job_type', 'volume-backup')->where('resource_id', $execution->scheduled_volume_backup_id)
+            ->whereIn('status', ['claimed', 'failed'])->whereNotNull('claim_token')->first();
+        if (! $occurrence || (! $complete && $occurrence->status === 'failed')) {
+            return;
+        }
+
+        $delivery = app(ScheduledJobDeliveryService::class);
+        $backup = $execution->scheduledVolumeBackup;
+        if ($complete) {
+            $delivery->complete($occurrence->uuid, $occurrence->claim_token);
+            $backup?->team?->notify(new BackupSuccess($backup, $execution->message));
+        } else {
+            $delivery->fail($occurrence->uuid, $occurrence->claim_token);
+            $backup?->team?->notify(new BackupFailed($backup, $execution->message ?? 'No uploaded archive could be confirmed.'));
+        }
     }
 
     private static function recordFailure(ScheduledVolumeBackupExecution $execution, string $category): void

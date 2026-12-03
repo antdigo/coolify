@@ -21,6 +21,7 @@ use App\Models\StandaloneDocker;
 use App\Models\Team;
 use App\Notifications\Channels\DiscordChannel;
 use App\Notifications\Dto\DiscordMessage;
+use App\Notifications\VolumeBackup\BackupFailed;
 use App\Notifications\VolumeBackup\BackupSuccess;
 use App\Services\HorizonNodeDrainer;
 use App\Services\ScheduledJobDeliveryService;
@@ -403,6 +404,58 @@ it('rechecks a multipart commit that is still becoming visible after the worker 
         ->and($execution->status)->toBe('success')
         ->and($replica->refresh()->s3_uploaded)->toBeTrue();
 });
+
+it('settles the scheduled occurrence when a streamed archive is checked after the worker stops', function (bool $committed, bool $claimExpired) {
+    [$backup, $storage] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $backup->team->discordNotificationSettings()->update(['discord_enabled' => true, 'backup_failure_discord_notifications' => true]);
+    $occurrence = ScheduledJobDelivery::create([
+        'schedule_key' => "scheduled-volume-backup:{$backup->id}", 'scheduled_for' => now(),
+        'job_type' => 'volume-backup', 'resource_id' => $backup->id, 'status' => 'enqueued',
+    ]);
+    app(ScheduledJobDeliveryService::class)->claim($occurrence->uuid, $occurrence->uuid);
+    $job = new VolumeBackupJob($backup, $occurrence->uuid);
+    $execution = $backup->executions()->create([
+        'uuid' => $job->archiveExecutionUuid, 'filename' => '/data/coolify/backups/recover.tar.gz',
+        'archive_streamed' => true, 'local_storage_deleted' => true, 's3_cleanup_pending' => true, 'status' => 'running',
+    ]);
+    $replica = $execution->s3Replicas()->create([
+        's3_storage_id' => $storage->id, 'object_path' => '/data/coolify/backups/recover-1.tar.gz',
+    ]);
+    $key = ltrim($replica->object_path, '/');
+    $disk = fakeMultiDestinationS3Disks();
+    $client = fakeMultiDestinationS3Client();
+    $disk->shouldReceive('getClient')->andReturn($client);
+    $client->shouldReceive('listObjectsV2')->twice()
+        ->with(['Bucket' => $storage->bucket, 'Prefix' => $key, 'MaxKeys' => 1])
+        ->andReturn(new Result, new Result($committed ? ['Contents' => [['Key' => $key, 'Size' => 128]]] : []));
+    fakeRemoteProcesses(['*cat */result*' => "size=128\ncaptured_at=100\nchecked_at=105", '*' => '']);
+
+    $job->failed(new RuntimeException('Worker stopped before the object was visible.'));
+
+    expect($occurrence->refresh()->status)->toBe('claimed')->and($execution->refresh()->s3_cleanup_pending)->toBeTrue();
+    Notification::assertNothingSent();
+
+    if ($claimExpired) {
+        app(ScheduledJobDeliveryService::class)->fail($occurrence->uuid, $occurrence->uuid);
+    }
+    fakeRemoteProcesses(['*cat */result*' => "size=128\ncaptured_at=100\nchecked_at=705", '*' => '']);
+    VolumeBackupRecoveryJob::recoverWithBounds($execution);
+
+    if ($committed) {
+        $this->assertModelMissing($occurrence);
+        expect($execution->refresh()->status)->toBe('success')->and($replica->refresh()->s3_uploaded)->toBeTrue();
+        Notification::assertSentTo($backup->team, BackupSuccess::class);
+    } else {
+        expect($occurrence->refresh()->status)->toBe('failed')
+            ->and($execution->refresh()->status)->toBe('failed')
+            ->and($replica->refresh()->s3_storage_deleted)->toBeTrue();
+        Notification::assertSentTo($backup->team, BackupFailed::class);
+    }
+})->with([
+    'committed' => [true, false],
+    'committed after the ledger expired' => [true, true],
+    'missing' => [false, false],
+]);
 
 it('can retry archive reconciliation after a source server disconnects', function () {
     [$backup, $first] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);

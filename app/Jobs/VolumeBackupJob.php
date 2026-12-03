@@ -62,10 +62,10 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         $this->retryExecutionId = $retryExecutionId;
         if ($retryExecutionId === null && $backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
             $this->remoteOnly = $backup->isRemoteOnlySnapshot();
-            $this->incrementalExecutionUuid = new_public_id();
+            $this->incrementalExecutionUuid = $occurrenceUuid ?? new_public_id();
             $this->differentialArchive = true;
         } elseif ($retryExecutionId === null) {
-            $this->archiveExecutionUuid = new_public_id();
+            $this->archiveExecutionUuid = $occurrenceUuid ?? new_public_id();
         }
         $this->onQueue(crons_queue());
         $this->timeout = $backup->timeout ?? ScheduledVolumeBackup::DEFAULT_TIMEOUT;
@@ -627,6 +627,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         $claimToken = $this->job?->uuid() ?? $this->occurrenceUuid;
         $failureMessage = $exception?->getMessage() ?? 'Volume backup timed out or was terminated.';
         $successfulArchive = false;
+        $uploadFailed = false;
         $receiptUuid = $this->incrementalExecutionUuid ?? $this->archiveExecutionUuid;
 
         // Retention runs after the archive is committed and can outlast the worker.
@@ -685,6 +686,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
             $successfulArchive = $execution->backup_mode === ScheduledVolumeBackup::MODE_FULL
                 && ! $execution->stop_recovery_pending && ($completedLocalArchive || $execution->hasLiveS3Copies());
+            $uploadFailed = $completedLocalArchive && $this->backup->save_s3 && $execution->s3_uploaded !== true;
             $execution->update([
                 'status' => ($execution->hasUsablePrimarySnapshot() || $successfulArchive) ? 'success' : 'failed',
                 'message' => $this->redact($failureMessage.$recoveryError),
@@ -692,6 +694,12 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 'filename' => $filename,
                 'local_storage_deleted' => $localStorageDeleted,
             ]);
+        }
+
+        // A streamed commit can become visible after this worker stops.
+        if (! $successfulArchive && $this->occurrenceUuid !== null && $this->occurrenceUuid === $receiptUuid
+            && $execution?->archive_streamed && $execution->s3_cleanup_pending) {
+            return;
         }
 
         if ($this->occurrenceUuid) {
@@ -705,7 +713,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
         $warning = $this->redact($failureMessage);
         $this->backup->team?->notify($successfulArchive
-            ? new BackupSuccess($this->backup, $warning, $this->backup->save_s3)
+            ? new BackupSuccess($this->backup, $warning, $uploadFailed)
             : new BackupFailed($this->backup, $warning));
     }
 
