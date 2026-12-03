@@ -3,7 +3,7 @@
 namespace App\Livewire\Project\Shared\Storages;
 
 use App\Actions\Shared\DeleteScheduledVolumeBackup;
-use App\Actions\Shared\PruneVolumeBackupSnapshots;
+use App\Actions\Shared\PruneVolumeBackups;
 use App\Jobs\VolumeBackupJob;
 use App\Jobs\VolumeBackupRecoveryJob;
 use App\Models\Application;
@@ -140,7 +140,7 @@ class VolumeBackups extends Component
             $this->disableLocalBackup = $this->backup->disable_local_backup;
             $this->keepContainersRunning = ! $this->backup->stop_during_backup;
             $selectedIds = $this->backup->selectedS3Storages()->pluck('id');
-            $this->s3StorageIds = ($selectedIds->isNotEmpty() ? $selectedIds : $this->availableS3Storages->take(1)->pluck('id'))->all();
+            $this->s3StorageIds = ($selectedIds->isNotEmpty() || $this->backup->isRemoteOnlySnapshot() ? $selectedIds : $this->availableS3Storages->take(1)->pluck('id'))->all();
             $this->retentionAmountLocally = $this->backup->retention_amount_locally;
             $this->retentionDaysLocally = $this->backup->retention_days_locally;
             $this->retentionMaxStorageLocally = $this->backup->retention_max_storage_locally;
@@ -225,6 +225,12 @@ class VolumeBackups extends Component
             $this->enabled = true;
             $this->backup = $this->persistBackup(true);
         } else {
+            if (! $this->enabled && $this->backup->missingRemoteDestination()) {
+                $this->addError('s3StorageIds', ScheduledVolumeBackup::MISSING_REMOTE_DESTINATION);
+
+                return;
+            }
+
             $this->enabled = ! $this->enabled;
             $this->backup->enabled = $this->enabled;
             $changedFields = auditChangedFields($this->backup);
@@ -246,6 +252,12 @@ class VolumeBackups extends Component
 
             $this->enabled = false;
             $this->backup = $this->persistBackup(false);
+        }
+
+        if ($this->backup->missingRemoteDestination()) {
+            $this->addError('s3StorageIds', ScheduledVolumeBackup::MISSING_REMOTE_DESTINATION);
+
+            return null;
         }
 
         VolumeBackupJob::dispatch($this->backup);
@@ -303,6 +315,8 @@ class VolumeBackups extends Component
         $deletedCount = $this->backup?->executions()
             ->where(fn ($query) => $query->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)
                 ->orWhereNull('snapshot_id'))
+            ->where('local_prune_pending', false)
+            ->whereDoesntHave('s3Replicas', fn ($query) => $query->where('prune_pending', true))
             ->where('status', 'failed')
             ->where('stop_recovery_pending', false)
             ->where('s3_cleanup_pending', false)
@@ -439,11 +453,11 @@ class VolumeBackups extends Component
 
             $server = $this->backup->server();
             if ($execution->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
-                if ($execution->snapshot_id && ($execution->local_repository || $this->delete_backup_s3)) {
+                if (($execution->snapshot_id || $execution->repository_path) && ($execution->local_repository || $this->delete_backup_s3)) {
                     if (! $server) {
                         throw new \RuntimeException('The server is unavailable for snapshot removal.');
                     }
-                    app(PruneVolumeBackupSnapshots::class)->handle($this->backup, $server, 'volume-backup-'.$execution->uuid,
+                    app(PruneVolumeBackups::class)->handle($this->backup, $server, 'volume-backup-'.$execution->uuid,
                         time() + $this->backup->timeout, $execution->local_repository, $this->delete_backup_s3, $execution->id);
                 }
             } else {

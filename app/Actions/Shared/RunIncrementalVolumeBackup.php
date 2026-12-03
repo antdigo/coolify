@@ -61,7 +61,7 @@ class RunIncrementalVolumeBackup
         string $source, string $verifySource, string $host, callable $wrap,
     ): array {
         $result = $this->run($server, $storage, $path, $password, $name, $deadline, [
-            '--json', 'backup', '--host', $host, '/volume',
+            '--json', 'backup', '--host', $host, '--tag', $name, '/volume',
         ], source: $source, capture: true, verifySource: $verifySource, wrap: $wrap);
         if ($result->exitCode() !== 3) {
             $this->requireSuccess($result);
@@ -83,7 +83,7 @@ class RunIncrementalVolumeBackup
 
     public function copy(
         Server $server, ?S3Storage $primary, S3Storage $destination, string $path,
-        string $name, int $deadline, string $id,
+        string $name, int $deadline, string $id, string $password,
     ): string {
         if (! self::validSnapshotId($id)) {
             throw new RuntimeException('Invalid restic snapshot identifier.');
@@ -100,27 +100,55 @@ class RunIncrementalVolumeBackup
             $source = $this->rclonePath('source', $primary, $path);
         }
         $target = $this->rclonePath('destination', $destination, $path);
-        $rclone = 'rclone --config=/dev/null --s3-no-check-bucket --transfers=4 --checkers=4'
-            .' --buffer-size=4Mi --s3-upload-concurrency=2 --s3-chunk-size=8Mi --stats=0';
-        // Restic keys, packs, indexes and snapshots are content-addressed. Avoid rereading every local pack on each delivery.
-        $comparison = $primary === null ? '--immutable --size-only' : '--immutable --checksum';
-        $copy = fn (string $command, string $suffix): string => $rclone.' '.$comparison.' '.$command.' '
-            .escapeshellarg($source.'/'.$suffix).' '.escapeshellarg($target.'/'.$suffix);
-        // Some remotes compare immutable objects by size only. Verify repository identity before mixing any keys or packs.
-        $commands = [
-            $copy('copyto', 'config'),
-            $rclone.' check --download --max-depth 1 --include /config '.escapeshellarg($source).' '.escapeshellarg($target),
-        ];
-        foreach (['keys', 'data', 'index'] as $directory) {
-            $commands[] = $copy('copy', $directory);
+        // All mirror operands are directories. A restricted S3 identity may get 403 probing a prefix as an object.
+        if ($destination->isS3()) {
+            $env['RCLONE_CONFIG_DESTINATION_NO_HEAD_OBJECT'] = 'true';
         }
-        $commands[] = $copy('copyto', 'snapshots/'.$id);
+        if ($primary?->isS3()) {
+            $env['RCLONE_CONFIG_SOURCE_NO_HEAD_OBJECT'] = 'true';
+        }
+        $env += [
+            'RESTIC_PASSWORD' => $password,
+            'RESTIC_FROM_PASSWORD' => $password,
+            'RESTIC_FROM_REPOSITORY' => $primary ? 'rclone:'.$source : $source,
+            'RESTIC_REPOSITORY' => 'rclone:mirror:',
+            'RCLONE_CONFIG' => '/dev/null',
+            'RCLONE_CONFIG_REPLICA_TYPE' => 'alias',
+            'RCLONE_CONFIG_REPLICA_REMOTE' => $target,
+            // Copy reachable blobs directly into the real index and data directories. Restic's new snapshot ID
+            // and lock are temporary. Only the canonical source snapshot is published to the physical replica.
+            'RCLONE_CONFIG_OBJECTS_TYPE' => 'combine',
+            'RCLONE_CONFIG_OBJECTS_UPSTREAMS' => 'keys=replica:keys data=replica:data index=replica:index locks=/tmp/locks snapshots=/tmp/snapshots',
+            // Combine mounts directories only. The empty read-only upstream makes its absent root config
+            // a file-not-found result for the outer union, which supplies the verified config file.
+            'RCLONE_CONFIG_TREE_TYPE' => 'union',
+            'RCLONE_CONFIG_TREE_UPSTREAMS' => '/tmp/empty:ro objects:',
+            'RCLONE_CONFIG_TREE_CREATE_POLICY' => 'ff',
+            'RCLONE_CONFIG_MIRROR_TYPE' => 'union',
+            'RCLONE_CONFIG_MIRROR_UPSTREAMS' => '/tmp/metadata:ro tree:',
+            'RCLONE_CONFIG_MIRROR_CREATE_POLICY' => 'ff',
+        ];
+        $rclone = 'rclone --s3-no-check-bucket --transfers=4 --checkers=4 --buffer-size=4Mi --s3-upload-concurrency=2 --s3-chunk-size=8Mi --stats=0';
+        $script = implode("\n", [
+            'mkdir -p /tmp/metadata /tmp/empty /tmp/snapshots /tmp/locks',
+            $rclone.' copy --immutable --max-depth 1 --include /config '.escapeshellarg($source).' replica:',
+            $rclone.' check --download --max-depth 1 --include /config '.escapeshellarg($source).' replica:',
+            $rclone.' copy --max-depth 1 --include /config replica: /tmp/metadata',
+            'test -s /tmp/metadata/config',
+            $rclone.' copy --immutable '.escapeshellarg($source.'/keys').' replica:keys',
+            'restic --no-cache --no-lock copy '.escapeshellarg($id),
+            // Restic can skip a missing source snapshot. Require a completed copy before publishing the receipt.
+            'set -- /tmp/snapshots/*; [ "$#" -eq 1 ] && [ -f "$1" ] || exit 1',
+            'echo '.escapeshellarg($id).' > /tmp/snapshot-id',
+            $rclone.' copy --immutable --files-from-raw /tmp/snapshot-id '.escapeshellarg($source.'/snapshots').' replica:snapshots',
+            $rclone.' cat --files-from-raw /tmp/snapshot-id replica:snapshots > /tmp/receipt',
+            'echo '.escapeshellarg($id.'  /tmp/receipt').' | sha256sum -c -',
 
-        // Publish this snapshot only once its encrypted objects are available in the replica.
+        ]);
+
         $this->requireSuccess($this->runContainer(
-            $server, $name, $deadline, $env,
-            RcloneTransfer::image(), ['sh', '-ec', implode("\n", $commands)],
-            $mount, $prepare,
+            $server, $name, $deadline, $env, config('constants.coolify.restic_backup_image'),
+            ['sh', '-ec', $script], $mount, $prepare, useRclone: true,
         ));
 
         return $id;
@@ -167,6 +195,18 @@ class RunIncrementalVolumeBackup
         }
     }
 
+    public function forgetInterruptedCapture(
+        Server $server, ?S3Storage $storage, string $path, string $password, string $name, int $deadline,
+        string $scheduleUuid, string $executionUuid,
+    ): void {
+        if (! preg_match('/^[a-zA-Z0-9_-]+$/D', $executionUuid)) {
+            throw new RuntimeException('Invalid capture identifier.');
+        }
+        $this->requireSuccess($this->run($server, $storage, $path, $password, $name, $deadline, [
+            'forget', '--host', $scheduleUuid, '--tag', 'volume-backup-'.$executionUuid, '--unsafe-allow-remove-all',
+        ]));
+    }
+
     public function prune(Server $server, ?S3Storage $storage, string $path, string $password, string $name, int $deadline): void
     {
         $this->requireSuccess($this->run($server, $storage, $path, $password, $name, $deadline, ['prune']));
@@ -193,7 +233,7 @@ class RunIncrementalVolumeBackup
             $env['AWS_ACCESS_KEY_ID'] = $storage->key;
             $env['AWS_SECRET_ACCESS_KEY'] = $storage->secret;
             $env['AWS_DEFAULT_REGION'] = $storage->region ?: 'us-east-1';
-            $options = ['-o', 's3.connections=4', '-o', 's3.bucket-lookup='.($storage->usesPathStyleEndpoint() ? 'path' : 'auto')];
+            $options = ['-o', 's3.connections=4', '-o', 's3.bucket-lookup='.($storage->usesPathStyleEndpoint() ? 'path' : 'dns')];
         } else {
             $useRclone = true;
             $env += $this->rcloneCredentials('storage', $storage);

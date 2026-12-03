@@ -59,10 +59,10 @@
                                 : $execution->s3_uploaded === true && ! $execution->s3_storage_deleted;
                             $executionCheckboxes = [];
                             $deleteActions = [];
-                            if (! $execution->local_storage_deleted) {
+                            if (! $execution->local_storage_deleted || $execution->local_prune_pending) {
                                 $deleteActions[] = 'This backup will be permanently deleted from local storage.';
                             }
-                            if ($hasLiveS3Copies || ($incremental && $s3Replicas->contains(fn ($replica) => $replica->snapshot_id && (! $replica->s3_storage_deleted || $replica->prune_pending)))) {
+                            if ($hasLiveS3Copies || ($incremental && $s3Replicas->contains(fn ($replica) => $replica->prune_pending || ($replica->snapshot_id && ! $replica->s3_storage_deleted)))) {
                                 $executionCheckboxes[] = [
                                     'id' => 'delete_backup_s3',
                                     'label' => 'Delete the selected backup permanently from every remote storage',

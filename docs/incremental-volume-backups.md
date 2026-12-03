@@ -9,11 +9,11 @@ Open **Backups** on the application or service and select its volume or director
 | Monthly | The first run of each calendar month starts an independent repository. |
 | Once | Runs share a single repository. Set the snapshot count and age limits to zero for unlimited history. |
 
-Calendar boundaries use the server timezone. Every restic snapshot describes the full file tree visible to that capture and can be restored by ID. The **Size** column reports the packed data added by the capture. Snapshot retention uses count and age at each location. Byte limits apply to full archives, because several snapshots can share the same stored bytes.
+Calendar boundaries use the server timezone. Every restic snapshot describes the full file tree visible to that capture and can be restored by ID. The **Size** column reports the packed data added by the capture. At each location, archives and snapshots share the same count and age limits, including after a frequency change. Byte limits apply to full archives, because several snapshots can share the same stored bytes.
 
-Choose destinations as for other backups. Local-only schedules write to the server. With a local copy enabled, the server holds the primary repository and copies missing objects to the selected remote storages. With local copies disabled, the first remote receives the capture directly. Later destinations receive the same snapshot ID after the objects it needs. A failed delivery can be retried from **Executions** using the saved primary. The backup directory follows the same team and volume path as full archives. Each repository below it has a separate identity for the schedule, primary location, and encryption key.
+Choose destinations as for other backups. Local-only schedules write to the server. With a local copy enabled, the server holds the primary repository and copies the snapshot to the selected remote storages. With local copies disabled, the first remote receives the capture directly. Each destination reuses the data in its own repository. Coolify transfers the missing blobs referenced by the requested snapshot and publishes the original snapshot ID after the transfer completes. A failed delivery can be retried from **Executions** using the saved primary. The backup directory follows the same team and volume path as full archives. Each repository below it has a separate identity for the schedule, primary location, and encryption key.
 
-Removing the last destination of a remote-only incremental schedule pauses that schedule. Choose a destination before enabling it again.
+Removing the last destination of a remote-only incremental schedule pauses it. To run it again, select a destination or explicitly enable local backups. Removing a failed destination also releases the primary snapshot for normal retention. Copies already delivered to that destination keep their recorded history.
 
 The helper mounts the source read-only. Keeping containers running allows files to change during a capture. Coolify flags a snapshot if restic reports unreadable files. Use a separate database backup for live database consistency.
 
@@ -34,7 +34,7 @@ RESTIC_PASSWORD="$(php -r '
 export RESTIC_PASSWORD
 ```
 
-Set `RESTIC_REPOSITORY` to the stored location. For local storage on the backup server, use `"/$REPOSITORY_PATH"`. For an S3 endpoint without a base path, use `"s3:$S3_ENDPOINT/$S3_BUCKET/$REPOSITORY_PATH"` with the full endpoint URL and the storage's region and credentials. For an rclone remote, use `"rclone:$REMOTE:$REMOTE_PATH"` with the same base directory and endpoint settings used when writing the backup. For SFTP use the saved host key.
+Set `RESTIC_REPOSITORY` to the stored location. For local storage on the backup server, use `"/$REPOSITORY_PATH"`. For an S3 endpoint without a base path, use `"s3:$S3_ENDPOINT/$S3_BUCKET/$REPOSITORY_PATH"` with the full endpoint URL and the storage's region and credentials. Include `-o s3.bucket-lookup=path` in the restic commands for path-style storage or `-o s3.bucket-lookup=dns` for virtual-hosted storage. For an rclone remote, use `"rclone:$REMOTE:$REMOTE_PATH"` with the same base directory and endpoint settings used when writing the backup. For SFTP use the saved host key.
 
 ```sh
 restic --no-lock snapshots

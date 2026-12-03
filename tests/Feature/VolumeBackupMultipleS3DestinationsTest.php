@@ -1,7 +1,7 @@
 <?php
 
 use App\Actions\Shared\DeleteScheduledVolumeBackup;
-use App\Actions\Shared\PruneVolumeBackupSnapshots;
+use App\Actions\Shared\PruneVolumeBackups;
 use App\Actions\Shared\RunIncrementalVolumeBackup;
 use App\Jobs\VolumeBackupJob;
 use App\Jobs\VolumeBackupRecoveryJob;
@@ -615,16 +615,117 @@ it('records a failed remote-only run when its queued settings would stage data o
         $primary->delete();
     }
 
-    expect(fn () => unserialize($queued)->handle())->toThrow(RuntimeException::class, 'incremental backup settings changed');
+    $message = $switchToArchive ? 'incremental backup settings changed' : ScheduledVolumeBackup::MISSING_REMOTE_DESTINATION;
+    expect(fn () => unserialize($queued)->handle())->toThrow(RuntimeException::class, $message);
     unserialize($queued)->failed(new RuntimeException('worker failed'));
 
     $entry = $backup->executions()->whereKeyNot($unrelated->id)->sole();
     expect($entry->status)->toBe('failed')
-        ->and($entry->message)->toContain('incremental backup settings changed')
+        ->and($entry->message)->toContain($message)
         ->and($entry->local_storage_deleted)->toBeTrue()
         ->and($entry->repository_path)->toBeNull()
         ->and($unrelated->fresh()->status)->toBe('running');
 })->with(['switched to a multi-destination tar archive' => [true], 'last destination removed' => [false]]);
+
+it('counts archives and snapshots together at each destination when switching formats', function () {
+    [$backup, $first, $second] = createMultiDestinationVolumeBackup([
+        'retention_amount_locally' => 1, 'retention_amount_s3' => 1,
+    ]);
+    fakeMultiDestinationS3Disks();
+    fakeRemoteProcesses(['*du -b*' => '128', '*' => '']);
+    (new VolumeBackupJob($backup))->handle();
+    $archive = $backup->executions()->sole();
+    $snapshot = str_repeat('a', 64);
+    $runner = Mockery::mock(RunIncrementalVolumeBackup::class);
+    $runner->shouldReceive('initialize')->once();
+    $runner->shouldReceive('capture')->once()->andReturn(['id' => $snapshot, 'size' => 15, 'partial' => false]);
+    $runner->shouldReceive('copy')->once()->andReturn($snapshot);
+    $runner->shouldReceive('copy')->once()->andThrow(new RuntimeException('Mirror offline'));
+    $runner->shouldReceive('forget')->once()->withArgs(fn ($server, $storage, $path, $password, $name, $deadline, $ids) => $storage?->is($first) && $ids === [$snapshot]);
+    $runner->shouldReceive('prune')->once();
+    app()->instance(RunIncrementalVolumeBackup::class, $runner);
+
+    $backup->update(['backup_mode' => ScheduledVolumeBackup::MODE_INCREMENTAL]);
+    (new VolumeBackupJob($backup->fresh()))->handle();
+
+    expect($archive->fresh()->local_storage_deleted)->toBeTrue()
+        ->and($archive->s3Replicas()->where('s3_storage_id', $first->id)->sole()->s3_storage_deleted)->toBeTrue()
+        ->and($archive->s3Replicas()->where('s3_storage_id', $second->id)->sole()->s3_storage_deleted)->toBeFalse();
+    $entry = $backup->executions()->where('snapshot_id', $snapshot)->sole();
+    $backup->update(['backup_mode' => ScheduledVolumeBackup::MODE_FULL]);
+    $this->travel(1)->seconds();
+    (new VolumeBackupJob($backup->fresh()))->handle();
+
+    $this->assertModelMissing($archive);
+    expect($entry->fresh()->canRetryDelivery())->toBeTrue()
+        ->and($entry->s3Replicas()->where('s3_storage_id', $first->id)->sole()->s3_storage_deleted)->toBeTrue();
+});
+
+it('applies archive byte limits and snapshot age across format changes', function () {
+    [$backup] = createMultiDestinationVolumeBackup([
+        'save_s3' => false, 'retention_amount_locally' => 0, 'retention_max_storage_locally' => 0.0000002,
+        'backup_mode' => ScheduledVolumeBackup::MODE_INCREMENTAL,
+    ]);
+    $first = str_repeat('a', 64);
+    $second = str_repeat('b', 64);
+    $runner = Mockery::mock(RunIncrementalVolumeBackup::class);
+    $runner->shouldReceive('initialize')->twice();
+    $runner->shouldReceive('capture')->twice()->andReturn(
+        ['id' => $first, 'size' => 1000000, 'partial' => false],
+        ['id' => $second, 'size' => 1000000, 'partial' => false],
+    );
+    $runner->shouldReceive('forget')->once()->withArgs(fn ($server, $storage, $path, $password, $name, $deadline, $ids) => $storage === null && $ids === [$first]);
+    $runner->shouldReceive('prune')->once();
+    app()->instance(RunIncrementalVolumeBackup::class, $runner);
+    fakeRemoteProcesses(['*du -b*' => '128', '*' => '']);
+
+    (new VolumeBackupJob($backup))->handle();
+    $this->travel(3)->days();
+    $backup->update(['backup_mode' => ScheduledVolumeBackup::MODE_FULL, 'retention_days_locally' => 2]);
+    (new VolumeBackupJob($backup->fresh()))->handle();
+    expect($backup->executions()->where('snapshot_id', $first)->sole()->local_storage_deleted)->toBeTrue();
+    $archive = $backup->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)->sole();
+    $backup->update(['backup_mode' => ScheduledVolumeBackup::MODE_INCREMENTAL]);
+    (new VolumeBackupJob($backup->fresh()))->handle();
+    expect($archive->fresh()->local_storage_deleted)->toBeFalse();
+
+    $this->travel(1)->seconds();
+    $backup->update(['backup_mode' => ScheduledVolumeBackup::MODE_FULL]);
+    (new VolumeBackupJob($backup->fresh()))->handle();
+
+    $this->assertModelMissing($archive);
+    expect($backup->executions()->where('snapshot_id', $second)->sole()->local_storage_deleted)->toBeFalse();
+});
+
+it('reclaims packs from an interrupted capture in its original repository', function (bool $remote) {
+    [$backup, $primary] = createMultiDestinationVolumeBackup([
+        'backup_mode' => ScheduledVolumeBackup::MODE_INCREMENTAL, 'save_s3' => $remote,
+        'disable_local_backup' => $remote, 'full_backup_frequency' => 'monthly',
+    ]);
+    $backup->syncS3Storages([$primary->id]);
+    $runner = Mockery::mock(RunIncrementalVolumeBackup::class);
+    $runner->shouldReceive('initialize')->twice();
+    $runner->shouldReceive('capture')->once()->andThrow(new RuntimeException('Interrupted'));
+    $runner->shouldReceive('capture')->once()->andReturn(['id' => str_repeat('b', 64), 'size' => 100, 'partial' => false]);
+    $runner->shouldReceive('prune')->once()->withArgs(fn ($server, $storage, $path) => str_ends_with($path, '/2027-01')
+        && ($remote ? $storage?->is($primary) : $storage === null));
+    $runner->shouldNotReceive('forget');
+    app()->instance(RunIncrementalVolumeBackup::class, $runner);
+
+    $this->travelTo(new DateTimeImmutable('2027-01-03'));
+    $job = new VolumeBackupJob($backup);
+    expect(fn () => $job->handle())->toThrow(RuntimeException::class, 'Interrupted');
+    $job->failed(new RuntimeException('Interrupted'));
+    $failed = $backup->executions()->sole();
+    expect($remote ? $failed->s3Replicas()->sole()->prune_pending : $failed->local_prune_pending)->toBeTrue();
+    $runner->shouldReceive('forgetInterruptedCapture')->once()
+        ->withArgs(fn ($server, $storage, $path, $password, $name, $deadline, $scheduleUuid, $executionUuid) => $scheduleUuid === $backup->uuid
+            && $executionUuid === $failed->uuid && $path === $failed->repository_path);
+    $this->travelTo(new DateTimeImmutable('2027-02-02'));
+    (new VolumeBackupJob($backup->fresh()))->handle();
+
+    expect($remote ? $failed->s3Replicas()->sole()->prune_pending : $failed->fresh()->local_prune_pending)->toBeFalse();
+})->with(['local repository' => false, 'remote repository' => true]);
 
 it('keeps a local snapshot past retention until its failed mirror can be retried', function () {
     [$backup, $mirror] = createMultiDestinationVolumeBackup([
@@ -643,7 +744,9 @@ it('keeps a local snapshot past retention until its failed mirror can be retried
     $runner->shouldReceive('copy')->once()->withArgs(fn ($server, $primary, $s3, $path, $name, $deadline, $id) => ! $primary && $s3->is($mirror) && $id === $first)
         ->andThrow(new RuntimeException('Mirror offline'));
     $runner->shouldReceive('copy')->once()->andReturn($second);
-    $runner->shouldReceive('copy')->once()->andReturn($first);
+    $runner->shouldReceive('copy')->once()
+        ->withArgs(fn ($server, $primary, $s3, $path, $name, $deadline, $id, $password) => $id === $first && $password === $backup->resticPassword())
+        ->andReturn($first);
     app()->instance(RunIncrementalVolumeBackup::class, $runner);
 
     (new VolumeBackupJob($backup))->handle();
@@ -658,6 +761,46 @@ it('keeps a local snapshot past retention until its failed mirror can be retried
     expect($entry->fresh()->canRetryDelivery())->toBeFalse()
         ->and($entry->s3Replicas()->sole()->snapshot_id)->toBe($first);
 });
+
+it('releases the local primary for retention when an in-flight mirror is removed', function (bool $disableRemote) {
+    [$backup, $kept, $removed] = createMultiDestinationVolumeBackup([
+        'backup_mode' => 'incremental', 'retention_amount_locally' => 1, 'retention_amount_s3' => 0,
+    ]);
+    $first = str_repeat('a', 64);
+    $second = str_repeat('b', 64);
+    $runner = Mockery::mock(RunIncrementalVolumeBackup::class);
+    $runner->shouldReceive('initialize')->twice();
+    $runner->shouldReceive('capture')->twice()->andReturn(
+        ['id' => $first, 'size' => 50, 'partial' => false],
+        ['id' => $second, 'size' => 20, 'partial' => false],
+    );
+    $runner->shouldReceive('copy')->once()->withArgs(fn ($server, $primary, $dest, $path, $name, $deadline, $id) => $dest->is($kept) && $id === $first)->andReturn($first);
+    $runner->shouldReceive('copy')->once()->withArgs(fn ($server, $primary, $dest) => $dest->is($removed))->andReturnUsing(function () use ($backup, $kept, $disableRemote) {
+        $edited = $backup->fresh();
+        if ($disableRemote) {
+            $edited->update(['save_s3' => false]);
+        } else {
+            $edited->syncS3Storages([$kept->id]);
+        }
+        throw new RuntimeException('Mirror disconnected while the schedule was edited.');
+    });
+    if (! $disableRemote) {
+        $runner->shouldReceive('copy')->once()->withArgs(fn ($server, $primary, $dest, $path, $name, $deadline, $id) => $dest->is($kept) && $id === $second)->andReturn($second);
+    }
+    $runner->shouldReceive('forget')->once()->withArgs(fn ($server, $storage, $path, $password, $name, $deadline, $ids) => $storage === null && $ids === [$first]);
+    $runner->shouldReceive('prune')->once();
+    app()->instance(RunIncrementalVolumeBackup::class, $runner);
+
+    (new VolumeBackupJob($backup))->handle();
+    $old = $backup->executions()->where('snapshot_id', $first)->sole();
+    expect($old->canRetryDelivery())->toBeFalse();
+    (new VolumeBackupJob($backup->fresh(), null, $old->id))->handle();
+    (new VolumeBackupJob($backup->fresh()))->handle();
+
+    expect($old->fresh()->local_storage_deleted)->toBeTrue()
+        ->and($old->s3Replicas()->where('s3_storage_id', $kept->id)->sole()->s3_storage_deleted)->toBeFalse()
+        ->and($old->s3Replicas()->where('s3_storage_id', $kept->id)->sole()->snapshot_id)->toBe($first);
+})->with(['remove failed mirror' => false, 'disable remote with destinations still selected' => true]);
 
 it('forgets expired snapshots from their original repository after a baseline rotates', function () {
     [$backup, $primary] = createMultiDestinationVolumeBackup([
@@ -741,7 +884,7 @@ it('removes only the requested remote receipt while a sibling still references t
     $first = $backup->executions()->sole();
     (new VolumeBackupJob($backup->fresh()))->handle();
 
-    app(PruneVolumeBackupSnapshots::class)->handle($backup, $server, 'volume-backup-test', time() + 60, deleteRemote: true, executionId: $first->id);
+    app(PruneVolumeBackups::class)->handle($backup, $server, 'volume-backup-test', time() + 60, deleteRemote: true, executionId: $first->id);
 
     expect($first->hasLiveS3Copies())->toBeFalse()
         ->and($first->fresh()->local_storage_deleted)->toBeFalse()

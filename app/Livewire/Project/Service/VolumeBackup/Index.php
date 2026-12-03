@@ -101,6 +101,11 @@ class Index extends Component
                 $this->loadSelectedSchedule($backupUuid);
                 abort_unless($this->selectedVolumeBackup, 404);
                 $this->authorize('manageBackups', $this->service);
+                if ($this->selectedVolumeBackup->missingRemoteDestination()) {
+                    $this->dispatch('error', ScheduledVolumeBackup::MISSING_REMOTE_DESTINATION);
+
+                    return;
+                }
                 VolumeBackupJob::dispatch($this->selectedVolumeBackup);
             }
 

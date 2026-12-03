@@ -18910,6 +18910,8 @@ paths:
           description: 'The token needs the write and deploy permissions.'
         '404':
           $ref: '#/components/responses/404'
+        '422':
+          description: 'Select a remote backup destination or explicitly switch to local backups.'
       security:
         -
           bearerAuth: []
@@ -18942,6 +18944,8 @@ paths:
           description: 'The token needs the write and deploy permissions.'
         '404':
           $ref: '#/components/responses/404'
+        '422':
+          description: 'Select a remote backup destination or explicitly switch to local backups.'
       security:
         -
           bearerAuth: []
@@ -18974,6 +18978,8 @@ paths:
           description: 'The token needs the write and deploy permissions.'
         '404':
           $ref: '#/components/responses/404'
+        '422':
+          description: 'Select a remote backup destination or explicitly switch to local backups.'
       security:
         -
           bearerAuth: []

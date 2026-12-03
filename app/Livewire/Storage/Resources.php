@@ -109,7 +109,7 @@ class Resources extends Component
         unset($this->selectedVolumeStorages[$backupId]);
 
         $this->dispatch('success', 'Storage removed.', match (true) {
-            in_array('enabled', $changedFields, true) => 'The remote-only schedule was paused because its last destination was removed.',
+            $backup->missingRemoteDestination() => 'The remote-only schedule is paused until a destination is selected.',
             $backup->save_s3 => 'This storage was removed from the schedule destinations.',
             default => 'S3 backup has been disabled for this schedule.',
         });
@@ -193,16 +193,11 @@ class Resources extends Component
             $changedFields[] = 's3_storage_id';
         }
         if ($storageIds->isEmpty() && $backup->save_s3) {
-            if ($backup instanceof ScheduledVolumeBackup && $backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL && $backup->disable_local_backup) {
-                $backup->disable_local_backup = false;
-                $changedFields[] = 'disable_local_backup';
-                if ($backup->enabled) {
-                    $backup->enabled = false;
-                    $changedFields[] = 'enabled';
-                }
+            $field = $backup instanceof ScheduledVolumeBackup && $backup->isRemoteOnlySnapshot() ? 'enabled' : 'save_s3';
+            if ($backup->{$field}) {
+                $backup->update([$field => false]);
+                $changedFields[] = $field;
             }
-            $backup->update(['save_s3' => false]);
-            $changedFields[] = 'save_s3';
         }
 
         return $changedFields;

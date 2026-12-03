@@ -1,5 +1,6 @@
 <?php
 
+use App\Jobs\VolumeBackupJob;
 use App\Models\Application;
 use App\Models\Environment;
 use App\Models\InstanceSettings;
@@ -16,6 +17,7 @@ use App\Models\StandalonePostgresql;
 use App\Models\Team;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Str;
@@ -532,4 +534,24 @@ it('saves monthly local snapshots and can stream them to a validated remote stor
 
     $this->withHeaders($this->headers)->putJson($path, [...$schedule, 'full_backup_frequency' => 'hourly'])
         ->assertUnprocessable()->assertJsonValidationErrors('full_backup_frequency');
+});
+
+it('requires a new destination or an explicit local schedule when the last remote-only destination disappears', function () {
+    Bus::fake([VolumeBackupJob::class]);
+    $path = "/api/v1/applications/{$this->application->uuid}/storages/{$this->volume->uuid}/backups";
+    $schedule = ['frequency' => 'daily', 'backup_mode' => 'incremental'];
+    $this->withHeaders($this->headers)->putJson($path, [
+        ...$schedule, 'save_s3' => true, 'disable_local_backup' => true, 's3_storage_uuid' => $this->s3Storage->uuid,
+    ])->assertCreated();
+    $this->s3Storage->delete();
+
+    $this->withHeaders($this->headers)->postJson($path.'/run')->assertUnprocessable();
+    $this->withHeaders($this->headers)->putJson($path, [...$schedule, 'enabled' => true])
+        ->assertUnprocessable()->assertJsonValidationErrors('save_s3');
+    Bus::assertNotDispatched(VolumeBackupJob::class);
+
+    $this->withHeaders($this->headers)->putJson($path, [...$schedule, 'save_s3' => false])
+        ->assertOk()->assertJsonPath('disable_local_backup', false);
+    $this->withHeaders($this->headers)->postJson($path.'/run')->assertOk();
+    Bus::assertDispatched(VolumeBackupJob::class);
 });

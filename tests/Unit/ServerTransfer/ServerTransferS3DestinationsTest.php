@@ -162,8 +162,8 @@ test('importing without the remote destination pauses only remote-only snapshot 
     $team = importTransferBundleIntoNewTeam($bundle, $this);
     $backup = ScheduledVolumeBackup::where('team_id', $team->id)->sole();
     expect($backup->enabled)->toBe(! $remoteOnly)
-        ->and($backup->save_s3)->toBeFalse()
-        ->and($backup->disable_local_backup)->toBeFalse();
+        ->and($backup->save_s3)->toBe($remoteOnly)
+        ->and($backup->disable_local_backup)->toBe($remoteOnly);
 })->with([false, true]);
 
 test('older incremental bundles keep remote-only backups', function () {

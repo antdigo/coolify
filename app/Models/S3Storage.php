@@ -184,12 +184,9 @@ class S3Storage extends BaseModel
                     ->each(function (ScheduledDatabaseBackup|ScheduledVolumeBackup $backup): void {
                         $backup->syncS3Storages($backup->s3Storages()->whereKeyNot($this->id)->pluck('s3_storages.id')->all());
                         if ($backup->s3_storage_id === null && $backup->save_s3) {
-                            $changes = ['save_s3' => false];
-                            if ($backup instanceof ScheduledVolumeBackup && $backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL && $backup->disable_local_backup) {
-                                // Losing a remote destination must not redirect an enabled, remote-only capture to disk.
-                                $changes += ['enabled' => false, 'disable_local_backup' => false];
-                            }
-                            $backup->update($changes);
+                            $backup->update($backup instanceof ScheduledVolumeBackup && $backup->isRemoteOnlySnapshot()
+                                ? ['enabled' => false]
+                                : ['save_s3' => false]);
                         }
                     });
             }

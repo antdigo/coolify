@@ -6,6 +6,7 @@ use App\Traits\HasS3Replicas;
 use App\Traits\RecordsWorkerHost;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Collection;
 
 class ScheduledVolumeBackupExecution extends BaseModel
 {
@@ -82,10 +83,25 @@ class ScheduledVolumeBackupExecution extends BaseModel
         return in_array($this->status, ['success', 'failed'], true) && $this->hasUsablePrimarySnapshot() && $this->hasPendingDeliveries();
     }
 
-    public function hasPendingDeliveries(): bool
+    /** @param list<int>|null $currentDestinationIds */
+    public function hasPendingDeliveries(?array $currentDestinationIds = null): bool
     {
-        return $this->s3Replicas->contains(fn (VolumeBackupS3Replica $replica): bool => $replica->s3_uploaded !== true
-            && ! $replica->s3_storage_deleted && $replica->s3_storage_id !== null);
+        return $this->pendingDeliveries($currentDestinationIds)->isNotEmpty();
+    }
+
+    /** @param list<int>|null $currentDestinationIds */
+    public function pendingDeliveries(?array $currentDestinationIds = null): Collection
+    {
+        $pending = $this->s3Replicas->filter(fn (VolumeBackupS3Replica $replica): bool => $replica->s3_uploaded !== true
+            && ! $replica->s3_storage_deleted && $replica->s3_storage_id !== null
+            && ($this->local_repository || $replica->s3_storage_id !== $this->s3_storage_id));
+        if ($pending->isEmpty()) {
+            return $pending;
+        }
+
+        $currentDestinationIds ??= $this->scheduledVolumeBackup()->first()?->snapshotDestinationIds() ?? [];
+
+        return $pending->whereInStrict('s3_storage_id', $currentDestinationIds);
     }
 
     public function hasPendingRecovery(): bool

@@ -255,6 +255,12 @@ test('service storage backups can be queued from the Livewire component', functi
         'frequency' => 'daily',
     ]);
 
+    $backup->update(['backup_mode' => 'incremental', 'save_s3' => true, 'disable_local_backup' => true]);
+    Livewire::test(ServiceVolumeBackupIndex::class, ['service' => $this->ownService])
+        ->call('backupNow', 'storage', $backup->uuid)->assertDispatched('error');
+    Queue::assertNotPushed(VolumeBackupJob::class);
+
+    $backup->update(['save_s3' => false, 'disable_local_backup' => false]);
     Livewire::test(ServiceVolumeBackupIndex::class, ['service' => $this->ownService])
         ->call('backupNow', 'storage', $backup->uuid)
         ->assertDispatched('success', 'Backup queued.');

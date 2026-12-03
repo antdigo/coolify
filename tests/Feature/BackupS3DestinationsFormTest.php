@@ -1,6 +1,6 @@
 <?php
 
-use App\Actions\Shared\PruneVolumeBackupSnapshots;
+use App\Actions\Shared\PruneVolumeBackups;
 use App\Jobs\VolumeBackupJob;
 use App\Livewire\Project\Database\BackupEdit;
 use App\Livewire\Project\Database\BackupExecutions;
@@ -357,7 +357,9 @@ it('shows each incremental snapshot ID and queues delivery retry only for a comp
         'team_id' => $this->team->id,
         'frequency' => 'daily',
         'backup_mode' => 'full',
+        'save_s3' => true,
     ]);
+    $backup->syncS3Storages([$this->firstStorage->id, $this->secondStorage->id]);
     $execution = $backup->executions()->create([
         'status' => 'success',
         'backup_mode' => 'incremental',
@@ -412,10 +414,38 @@ it('can move incremental backups to a validated WebDAV destination or remove the
     Livewire::test(StorageResources::class, ['storage' => $this->secondStorage])
         ->call('disableVolumeS3', $backup->id)
         ->assertDispatched('success');
-    expect($backup->refresh()->save_s3)->toBeFalse()
+    expect($backup->refresh()->save_s3)->toBe($remoteOnly)
         ->and($backup->enabled)->toBe(! $remoteOnly)
-        ->and($backup->disable_local_backup)->toBeFalse();
+        ->and($backup->disable_local_backup)->toBe($remoteOnly);
 })->with([false, true]);
+
+it('requires explicit reconfiguration after deleting the last remote-only snapshot destination', function () {
+    Bus::fake([VolumeBackupJob::class]);
+    $backup = $this->volume->scheduledBackups()->create([
+        'team_id' => $this->team->id, 'frequency' => 'daily', 'enabled' => true,
+        'backup_mode' => 'incremental', 'save_s3' => true, 'disable_local_backup' => true,
+    ]);
+    $backup->syncS3Storages([$this->firstStorage->id]);
+    $this->firstStorage->delete();
+
+    expect($backup->refresh()->enabled)->toBeFalse()
+        ->and($backup->save_s3)->toBeTrue()
+        ->and($backup->disable_local_backup)->toBeTrue();
+    $component = Livewire::test(VolumeBackups::class, ['storage' => $this->volume, 'resource' => $this->application])
+        ->assertSet('s3StorageIds', [])
+        ->call('toggleEnabled')->assertHasErrors('s3StorageIds')
+        ->call('backupNow')->assertHasErrors('s3StorageIds');
+    expect($backup->fresh()->enabled)->toBeFalse();
+    Bus::assertNotDispatched(VolumeBackupJob::class);
+
+    $component->set('s3StorageIds', [$this->secondStorage->id])->assertHasNoErrors()
+        ->call('toggleEnabled')->assertHasNoErrors()
+        ->call('backupNow');
+    expect($backup->refresh()->enabled)->toBeTrue()
+        ->and($backup->s3_storage_id)->toBe($this->secondStorage->id)
+        ->and($backup->disable_local_backup)->toBeTrue();
+    Bus::assertDispatched(VolumeBackupJob::class);
+});
 
 it('derives a stable repository password per schedule from the installation key and honors the existing override', function () {
     $backup = $this->volume->scheduledBackups()->create(['team_id' => $this->team->id, 'frequency' => 'daily']);
@@ -431,18 +461,20 @@ it('derives a stable repository password per schedule from the installation key 
     expect($backup->resticPassword())->toBe(hash_hmac('sha256', $backup->uuid, $secret));
 });
 
-it('preserves the receipt when removing a stored snapshot fails', function () {
+it('preserves the receipt when removing a stored snapshot fails', function (bool $interrupted) {
     InstanceSettings::get()->update(['disable_two_step_confirmation' => true]);
     $backup = $this->volume->scheduledBackups()->create(['team_id' => $this->team->id, 'frequency' => 'daily']);
     $execution = $backup->executions()->create([
-        'backup_mode' => 'incremental', 'status' => 'success', 'snapshot_id' => str_repeat('a', 64),
+        'backup_mode' => 'incremental', 'status' => $interrupted ? 'failed' : 'success', 'snapshot_id' => $interrupted ? null : str_repeat('a', 64),
+        'local_prune_pending' => $interrupted, 'repository_path' => 'test/repository',
         'local_repository' => true, 'local_storage_deleted' => false,
     ]);
-    $prune = Mockery::mock(PruneVolumeBackupSnapshots::class);
+    $prune = Mockery::mock(PruneVolumeBackups::class);
     $prune->shouldReceive('handle')->once()->andThrow(new RuntimeException('repository offline'));
-    app()->instance(PruneVolumeBackupSnapshots::class, $prune);
+    app()->instance(PruneVolumeBackups::class, $prune);
 
     Livewire::test(VolumeBackups::class, ['storage' => $this->volume, 'resource' => $this->application])
+        ->call('cleanupFailed')
         ->call('deleteBackup', $execution->id, '')->assertDispatched('error');
-    expect($execution->fresh()?->snapshot_id)->toBe(str_repeat('a', 64));
-});
+    expect($execution->fresh())->not->toBeNull();
+})->with([false, true]);

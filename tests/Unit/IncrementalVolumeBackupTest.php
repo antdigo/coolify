@@ -75,19 +75,38 @@ it('mounts only the local repository for maintenance and sends its password over
         && ! str_contains($process->input, 'AWS_'));
 });
 
+it('uses the same schedule and execution tag to clean up an interrupted capture', function () {
+    $server = incrementalRunnerServer();
+    $runner = new RunIncrementalVolumeBackup;
+    $path = incrementalRunnerPath();
+    $deadline = time() + 60;
+    $id = str_repeat('a', 64);
+    Process::fake(fn () => Process::result(json_encode(['message_type' => 'summary', 'snapshot_id' => $id])));
+
+    $runner->capture($server, null, $path, 'password', 'volume-backup-interrupted', $deadline, 'data', 'true', 'schedule', fn ($command) => $command);
+    $runner->forgetInterruptedCapture($server, null, $path, 'password', 'current-helper', $deadline, 'schedule', 'interrupted');
+
+    Process::assertRan(fn (PendingProcess $process) => preg_match('/--json.*?backup.*?--host.*?schedule.*?--tag.*?volume-backup-interrupted.*?\/volume/s', $process->command));
+    Process::assertRan(fn (PendingProcess $process) => preg_match('/forget.*?--host.*?schedule.*?--tag.*?volume-backup-interrupted.*?--unsafe-allow-remove-all/s', $process->command));
+});
+
 it('mirrors a local repository read-only and publishes the requested snapshot last', function () {
     $server = incrementalRunnerServer();
     $storage = new S3Storage(['type' => 'webdav', 'endpoint' => 'https://storage.example/dav', 'key' => 'backup', 'secret' => 'private-password']);
     $id = str_repeat('a', 64);
     Process::fake();
 
-    expect((new RunIncrementalVolumeBackup)->copy($server, null, $storage, incrementalRunnerPath(), 'helper', time() + 60, $id))->toBe($id);
+    expect((new RunIncrementalVolumeBackup)->copy($server, null, $storage, incrementalRunnerPath(), 'helper', time() + 60, $id, 'repository-secret'))->toBe($id);
     Process::assertRan(fn (PendingProcess $process) => str_contains($process->command, 'source=/'.incrementalRunnerPath().',target=/repository,readonly')
-        && str_contains($process->command, '--immutable --size-only')
+        && str_contains($process->command, 'restic --no-cache --no-lock copy')
+        && ! str_contains($process->command, 'repository-secret')
+        && str_contains($process->input, 'RESTIC_FROM_REPOSITORY=/repository')
+        && str_contains($process->input, 'RESTIC_PASSWORD=repository-secret')
         && str_contains($process->command, 'check --download')
         && strpos($process->command, 'check --download') < strpos($process->command, '/repository/keys')
-        && str_contains($process->command, '/repository/snapshots/'.$id)
-        && strpos($process->command, '/repository/index') < strpos($process->command, '/repository/snapshots/'.$id)
+        && str_contains($process->command, '/repository/snapshots') && str_contains($process->command, $id)
+        && ! str_contains($process->command, '/repository/data')
+        && strpos($process->command, 'restic --no-cache --no-lock copy') < strpos($process->command, '/repository/snapshots')
         && str_contains($process->input, 'RCLONE_CONFIG_DESTINATION_TYPE=webdav')
         && ! str_contains($process->command, 'private-password'));
 });
@@ -114,10 +133,10 @@ it('applies skipped TLS verification only to the configured endpoint in a mixed 
     $source = new S3Storage(['endpoint' => 'https://storage.example/s3', 'bucket' => 'backup', 'key' => 'backup', 'secret' => 'source-secret', 'skip_tls_verification' => true]);
     $destination = new S3Storage(['type' => 'webdav', 'endpoint' => 'https://target.example', 'key' => 'backup', 'secret' => 'target-secret']);
     Process::fake();
-    (new RunIncrementalVolumeBackup)->copy($server, $source, $destination, incrementalRunnerPath(), 'helper', time() + 60, str_repeat('b', 64));
+    (new RunIncrementalVolumeBackup)->copy($server, $source, $destination, incrementalRunnerPath(), 'helper', time() + 60, str_repeat('b', 64), 'repository-secret');
 
     Process::assertRan(fn (PendingProcess $process) => str_contains($process->command, 'source,override.no_check_certificate=true:backup/')
-        && ! str_contains($process->command, 'destination,override')
+        && ! str_contains($process->input, 'destination,override')
         && ! str_contains($process->input, 'RCLONE_NO_CHECK_CERTIFICATE')
         && str_contains($process->input, 'RCLONE_CONFIG_SOURCE_ENDPOINT=https://storage.example/s3'));
 });
@@ -130,4 +149,13 @@ it('refuses to open an SFTP repository without its saved host key', function () 
     expect(fn () => (new RunIncrementalVolumeBackup)->initialize($server, $storage, incrementalRunnerPath(), 'repository-secret', 'helper', time() + 60))
         ->toThrow(RuntimeException::class, S3Storage::SFTP_HOST_KEY_MISSING_MESSAGE);
     Process::assertNothingRan();
+});
+
+it('uses the saved virtual-hosted addressing style on native S3', function () {
+    $server = incrementalRunnerServer();
+    $storage = new S3Storage(['endpoint' => 'https://storage.example', 'bucket' => 'backups', 'region' => 'us-east-1', 'key' => 'access', 'secret' => 'private', 'use_path_style_endpoint' => false]);
+    Process::fake();
+    (new RunIncrementalVolumeBackup)->initialize($server, $storage, incrementalRunnerPath(), 'repository-secret', 'helper', time() + 60);
+
+    Process::assertRan(fn (PendingProcess $process) => str_contains($process->command, 's3.bucket-lookup=dns'));
 });

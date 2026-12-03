@@ -21,6 +21,8 @@ class ScheduledVolumeBackup extends BaseModel
 
     public const array FULL_BACKUP_FREQUENCIES = ['once', 'weekly', 'monthly'];
 
+    public const string MISSING_REMOTE_DESTINATION = 'Select a remote backup destination or explicitly switch to local backups.';
+
     public const int DEFAULT_TIMEOUT = 36000;
 
     protected $fillable = [
@@ -138,6 +140,22 @@ class ScheduledVolumeBackup extends BaseModel
     public function s3Storages(): BelongsToMany
     {
         return $this->belongsToMany(S3Storage::class, 'scheduled_volume_backup_s3_storage')->withTimestamps();
+    }
+
+    public function isRemoteOnlySnapshot(): bool
+    {
+        return $this->backup_mode === self::MODE_INCREMENTAL && $this->save_s3 && $this->disable_local_backup;
+    }
+
+    public function missingRemoteDestination(): bool
+    {
+        return $this->isRemoteOnlySnapshot() && $this->s3_storage_id === null && ! $this->s3Storages()->exists();
+    }
+
+    /** @return list<int> */
+    public function snapshotDestinationIds(): array
+    {
+        return $this->save_s3 ? $this->selectedS3Storages()->pluck('id')->all() : [];
     }
 
     public function executions(): HasMany

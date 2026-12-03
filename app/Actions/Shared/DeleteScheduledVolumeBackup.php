@@ -62,12 +62,12 @@ class DeleteScheduledVolumeBackup
             }
 
             if (($deleteLocalArchives || $deleteS3Archives) && $backup->executions()
-                ->where('backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL)->whereNotNull('snapshot_id')->exists()) {
+                ->where('backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL)->whereNotNull('repository_path')->exists()) {
                 $server ??= $backup->server();
                 if (! $server) {
                     throw new \RuntimeException('The server is unavailable for snapshot removal.');
                 }
-                app(PruneVolumeBackupSnapshots::class)->handle($backup, $server, 'volume-backup-'.$backup->uuid,
+                app(PruneVolumeBackups::class)->handle($backup, $server, 'volume-backup-'.$backup->uuid,
                     time() + $backup->timeout, $deleteLocalArchives, $deleteS3Archives);
             }
 
