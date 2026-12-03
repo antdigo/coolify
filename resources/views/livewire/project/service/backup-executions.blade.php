@@ -28,13 +28,17 @@
                             <x-forms.copy-input label="Repository path" :text="$selectedExecution['repository_path']" />
                         @endif
                     </div>
+                    @if ($selectedExecution['local_snapshot'])
+                        <x-status-badge label="Local repository" :status="$selectedExecution['local_status']"
+                            :type="$selectedExecution['local_status'] === 'Available' ? 'success' : 'neutral'" />
+                    @endif
                     @if ($selectedExecution['destinations'])
                         <div class="flex flex-col gap-2">
                             <h3 class="text-sm font-medium">Snapshot destinations</h3>
                             @foreach ($selectedExecution['destinations'] as $destination)
                                 <div wire:key="service-snapshot-destination-{{ $destination['id'] }}" class="grid items-center gap-2 sm:grid-cols-2">
                                     <x-status-badge :label="$destination['name']" :status="$destination['status']"
-                                        :type="match ($destination['status']) { 'Available' => 'success', 'Failed' => 'error', 'Partial', 'Availability unverified' => 'warning', default => 'neutral' }" />
+                                        :type="match ($destination['status']) { 'Delivered' => 'success', 'Failed' => 'error', 'Partial' => 'warning', default => 'neutral' }" />
                                     @if ($destination['snapshot_id'])
                                         <x-forms.copy-input :text="$destination['snapshot_id']" />
                                     @endif

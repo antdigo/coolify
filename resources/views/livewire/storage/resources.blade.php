@@ -160,7 +160,7 @@
                             <x-modal-confirmation title="Remove this storage from the backup schedule?"
                                 submitAction="disableVolumeS3({{ $backup->id }})" :confirmWithText="false"
                                 :confirmWithPassword="false" step2ButtonText="Remove storage"
-                                :actions="[$incremental ? 'This schedule must keep an S3 destination.' : 'Backups from this schedule will no longer be uploaded to this storage. S3 backup turns off when no other storage remains.']">
+                                :actions="[$incremental && $backup->disable_local_backup ? 'Removing the last remote storage pauses this remote-only schedule.' : 'Backups from this schedule will no longer be uploaded to this storage. S3 backup turns off when no other storage remains.']">
                                 <x-slot:trigger>
                                     <button type="button"
                                         class="icon-button shrink-0 text-red-500 hover:text-red-600 dark:text-red-400 dark:hover:text-red-300"

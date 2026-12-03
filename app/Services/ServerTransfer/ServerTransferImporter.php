@@ -2646,17 +2646,30 @@ class ServerTransferImporter
             $s3Id = $s3Ids[0] ?? null;
             $this->warnAboutMissingS3Storage($backupPayload, $s3Id, 'volume '.($volume->name ?? $volume->mount_path));
 
+            $saveS3 = (bool) data_get($backupPayload, 'save_s3');
+            $enabled = (bool) data_get($backupPayload, 'enabled', true);
+            $disableLocalBackup = (bool) data_get($backupPayload, 'disable_local_backup', false);
+            if ($mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
+                // Older incremental bundles always kept remote snapshots only.
+                $disableLocalBackup = $saveS3 && ($disableLocalBackup || ! array_key_exists('full_backup_frequency', $backupPayload));
+                if ($disableLocalBackup && $s3Id === null) {
+                    $enabled = false;
+                    $disableLocalBackup = false;
+                }
+            }
+
             $importedBackup = ScheduledVolumeBackup::create([
                 'uuid' => $uuid,
                 'backupable_type' => $volume->getMorphClass(),
                 'backupable_id' => $volume->id,
                 'backup_mode' => $mode,
+                'full_backup_frequency' => data_get($backupPayload, 'full_backup_frequency', 'once'),
                 'team_id' => $teamId,
                 's3_storage_id' => $s3Id,
                 'frequency' => data_get($backupPayload, 'frequency'),
-                'enabled' => (bool) data_get($backupPayload, 'enabled', true) && ($mode !== ScheduledVolumeBackup::MODE_INCREMENTAL || $s3Id !== null),
-                'save_s3' => (bool) data_get($backupPayload, 'save_s3', false) && $s3Id !== null,
-                'disable_local_backup' => (bool) data_get($backupPayload, 'disable_local_backup', false),
+                'enabled' => $enabled,
+                'save_s3' => $saveS3 && $s3Id !== null,
+                'disable_local_backup' => $disableLocalBackup,
                 'stop_during_backup' => (bool) data_get($backupPayload, 'stop_during_backup', false),
                 'retention_amount_locally' => data_get($backupPayload, 'retention_amount_locally'),
                 'retention_days_locally' => data_get($backupPayload, 'retention_days_locally'),

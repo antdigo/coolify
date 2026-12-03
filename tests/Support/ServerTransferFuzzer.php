@@ -54,6 +54,7 @@ final class ServerTransferFuzzer
         }
 
         return match (true) {
+            $name === 'full_backup_frequency' => $current === 'weekly' ? 'monthly' : 'weekly',
             $name === 'backup_mode' => $current === 'incremental' ? 'full' : 'incremental',
             str_contains($cast, 'array') || str_contains($cast, 'json') || str_contains($cast, 'collection') || str_contains($cast, 'Schemaless') || str_contains($type, 'json') => ['fuzz' => $name],
             in_array($cast, ['bool', 'boolean'], true) || str_contains($type, 'bool') || in_array($default, ['true', 'false'], true) => ! filter_var($current ?? $default, FILTER_VALIDATE_BOOLEAN),

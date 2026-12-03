@@ -37,6 +37,7 @@ class DeleteScheduledVolumeBackup
 
             if ($deleteLocalArchives) {
                 $localFilenames = $backup->executions()
+                    ->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)
                     ->where('local_storage_deleted', false)
                     ->pluck('filename')
                     ->filter()
@@ -58,6 +59,16 @@ class DeleteScheduledVolumeBackup
                     ->whereHas('s3Replicas', fn ($query) => $query->where('s3_uploaded', true)->where('s3_storage_deleted', false))
                     ->get()
                     ->each(fn (ScheduledVolumeBackupExecution $execution) => $execution->deleteS3Copies());
+            }
+
+            if (($deleteLocalArchives || $deleteS3Archives) && $backup->executions()
+                ->where('backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL)->whereNotNull('snapshot_id')->exists()) {
+                $server ??= $backup->server();
+                if (! $server) {
+                    throw new \RuntimeException('The server is unavailable for snapshot removal.');
+                }
+                app(PruneVolumeBackupSnapshots::class)->handle($backup, $server, 'volume-backup-'.$backup->uuid,
+                    time() + $backup->timeout, $deleteLocalArchives, $deleteS3Archives);
             }
 
             $backup->delete();

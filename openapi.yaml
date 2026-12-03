@@ -20385,12 +20385,20 @@ components:
           type: boolean
           default: true
         backup_mode:
-          description: 'Full archives or incremental snapshots. Incremental mode requires save_s3 and destinations that use the S3 protocol.'
+          description: 'Create a full archive on every run, or store incremental snapshots locally, remotely, or both.'
           type: string
           default: full
           enum:
             - full
             - incremental
+        full_backup_frequency:
+          description: 'When incremental backups start a new full backup. Applies only to incremental mode.'
+          type: string
+          default: once
+          enum:
+            - once
+            - weekly
+            - monthly
         save_s3:
           type: boolean
           default: false
@@ -20422,6 +20430,7 @@ components:
           maximum: 2147483647
           minimum: 0
         retention_max_storage_locally:
+          description: 'Maximum local archive storage in GB. Applies to full archives only.'
           type: number
           format: float
           default: 0
@@ -20438,6 +20447,7 @@ components:
           maximum: 2147483647
           minimum: 0
         retention_max_storage_s3:
+          description: 'Maximum remote archive storage in GB. Applies to full archives only.'
           type: number
           format: float
           default: 0
@@ -20464,6 +20474,7 @@ components:
         - frequency
         - enabled
         - backup_mode
+        - full_backup_frequency
         - save_s3
         - disable_local_backup
         - stop_during_backup
@@ -20497,6 +20508,14 @@ components:
           enum:
             - full
             - incremental
+        full_backup_frequency:
+          description: 'When incremental backups start a new full backup. Applies only to incremental mode.'
+          type: string
+          default: once
+          enum:
+            - once
+            - weekly
+            - monthly
         save_s3:
           type: boolean
         disable_local_backup:
@@ -20518,6 +20537,7 @@ components:
         retention_days_locally:
           type: integer
         retention_max_storage_locally:
+          description: 'Maximum local archive storage in GB. Applies to full archives only.'
           type: number
           format: float
         retention_amount_s3:
@@ -20525,6 +20545,7 @@ components:
         retention_days_s3:
           type: integer
         retention_max_storage_s3:
+          description: 'Maximum remote archive storage in GB. Applies to full archives only.'
           type: number
           format: float
         timeout:

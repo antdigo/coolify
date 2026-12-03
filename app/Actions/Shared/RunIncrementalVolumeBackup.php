@@ -5,15 +5,37 @@ namespace App\Actions\Shared;
 use App\Helpers\SshMultiplexingHelper;
 use App\Models\S3Storage;
 use App\Models\Server;
-use DateTimeInterface;
+use App\Services\RcloneTransfer;
 use Illuminate\Contracts\Process\ProcessResult;
 use RuntimeException;
 
 class RunIncrementalVolumeBackup
 {
-    public static function repositoryPath(string $scheduleUuid, string $primaryUuid, string $password, ?DateTimeInterface $week): string
+    public static function repositoryPath(string $backupDirectory, string $scheduleUuid, string $primaryUuid, string $password, ?string $period): string
     {
-        return 'data/coolify/backups/volumes/restic/'.$scheduleUuid.'/'.$primaryUuid.'/'.substr(hash('sha256', $password), 0, 16).($week ? '/'.$week->format('o-\\WW') : '');
+        if (! str_starts_with($backupDirectory, '/')) {
+            throw new RuntimeException('Invalid restic repository path.');
+        }
+        $path = substr($backupDirectory, 1).'/restic/'.$scheduleUuid.'/'.$primaryUuid.'/'.substr(hash('sha256', $password), 0, 16);
+        $path .= '/'.($period ?? 'continuous');
+        self::validatePath($path);
+
+        return $path;
+    }
+
+    private static function validatePath(string $path, bool $allowLegacy = false): void
+    {
+        $root = preg_quote(ltrim(backup_dir(), '/').'/volumes/', '~');
+        $id = '[a-zA-Z0-9_-]+';
+        $identity = "restic/$id/$id/[0-9a-f]{16}";
+        $period = '(?:continuous|[0-9]{4}-(?:W[0-9]{2}|[0-9]{2}))';
+        $pattern = "$id/$id/$identity/$period";
+        if ($allowLegacy) {
+            $pattern = "(?:$pattern|$identity(?:/[0-9]{4}-W[0-9]{2})?)";
+        }
+        if (! preg_match("~^{$root}{$pattern}$~D", $path)) {
+            throw new RuntimeException('Invalid restic repository path.');
+        }
     }
 
     private static function validSnapshotId(mixed $id): bool
@@ -21,11 +43,11 @@ class RunIncrementalVolumeBackup
         return is_string($id) && preg_match('/^[0-9a-f]{64}$/D', $id) === 1;
     }
 
-    public function initialize(Server $server, S3Storage $storage, string $path, string $password, string $name, int $deadline): void
+    public function initialize(Server $server, ?S3Storage $storage, string $path, string $password, string $name, int $deadline, ?string $source = null): void
     {
-        $opened = $this->run($server, $storage, $path, $password, $name, $deadline, ['cat', 'config']);
+        $opened = $this->run($server, $storage, $path, $password, $name, $deadline, ['cat', 'config'], source: $source, createDirectory: true);
         if ($opened->exitCode() === 10) {
-            $this->requireSuccess($this->run($server, $storage, $path, $password, $name, $deadline, ['init']));
+            $this->requireSuccess($this->run($server, $storage, $path, $password, $name, $deadline, ['init'], source: $source));
         } else {
             $this->requireSuccess($opened);
         }
@@ -35,12 +57,12 @@ class RunIncrementalVolumeBackup
      * @return array{id: string, size: int, partial: bool}
      */
     public function capture(
-        Server $server, S3Storage $storage, string $path, string $password, string $name, int $deadline,
+        Server $server, ?S3Storage $storage, string $path, string $password, string $name, int $deadline,
         string $source, string $verifySource, string $host, callable $wrap,
     ): array {
         $result = $this->run($server, $storage, $path, $password, $name, $deadline, [
             '--json', 'backup', '--host', $host, '/volume',
-        ], volume: $source, verifySource: $verifySource, wrap: $wrap);
+        ], source: $source, capture: true, verifySource: $verifySource, wrap: $wrap);
         if ($result->exitCode() !== 3) {
             $this->requireSuccess($result);
         }
@@ -60,21 +82,35 @@ class RunIncrementalVolumeBackup
     }
 
     public function copy(
-        Server $server, S3Storage $primary, S3Storage $destination, string $path,
+        Server $server, ?S3Storage $primary, S3Storage $destination, string $path,
         string $name, int $deadline, string $id,
     ): string {
         if (! self::validSnapshotId($id)) {
             throw new RuntimeException('Invalid restic snapshot identifier.');
         }
 
-        $env = $this->rcloneCredentials('SOURCE', $primary) + $this->rcloneCredentials('DESTINATION', $destination);
-        $source = 'source:'.$primary->bucket.'/'.$path;
-        $target = 'destination:'.$destination->bucket.'/'.$path;
-        $rclone = 'rclone --config=/dev/null --s3-no-check-bucket --immutable --checksum --transfers=4 --checkers=4'
+        self::validatePath($path, allowLegacy: $primary !== null);
+        $env = $this->rcloneCredentials('destination', $destination);
+        $mount = $prepare = '';
+        if ($primary === null) {
+            $source = '/repository';
+            [$mount, $prepare] = $this->localRepository($server, '/'.$path, readOnly: true);
+        } else {
+            $env += $this->rcloneCredentials('source', $primary);
+            $source = $this->rclonePath('source', $primary, $path);
+        }
+        $target = $this->rclonePath('destination', $destination, $path);
+        $rclone = 'rclone --config=/dev/null --s3-no-check-bucket --transfers=4 --checkers=4'
             .' --buffer-size=4Mi --s3-upload-concurrency=2 --s3-chunk-size=8Mi --stats=0';
-        $copy = fn (string $command, string $suffix): string => $rclone.' '.$command.' '
+        // Restic keys, packs, indexes and snapshots are content-addressed. Avoid rereading every local pack on each delivery.
+        $comparison = $primary === null ? '--immutable --size-only' : '--immutable --checksum';
+        $copy = fn (string $command, string $suffix): string => $rclone.' '.$comparison.' '.$command.' '
             .escapeshellarg($source.'/'.$suffix).' '.escapeshellarg($target.'/'.$suffix);
-        $commands = [$copy('copyto', 'config')];
+        // Some remotes compare immutable objects by size only. Verify repository identity before mixing any keys or packs.
+        $commands = [
+            $copy('copyto', 'config'),
+            $rclone.' check --download --max-depth 1 --include /config '.escapeshellarg($source).' '.escapeshellarg($target),
+        ];
         foreach (['keys', 'data', 'index'] as $directory) {
             $commands[] = $copy('copy', $directory);
         }
@@ -83,7 +119,8 @@ class RunIncrementalVolumeBackup
         // Publish this snapshot only once its encrypted objects are available in the replica.
         $this->requireSuccess($this->runContainer(
             $server, $name, $deadline, $env,
-            config('constants.coolify.rclone_image'), ['sh', '-ec', implode("\n", $commands)],
+            RcloneTransfer::image(), ['sh', '-ec', implode("\n", $commands)],
+            $mount, $prepare,
         ));
 
         return $id;
@@ -91,21 +128,35 @@ class RunIncrementalVolumeBackup
 
     private function rcloneCredentials(string $remote, S3Storage $storage): array
     {
-        $prefix = 'RCLONE_CONFIG_'.$remote.'_';
+        $options = $storage->isS3() ? [
+            'type' => 's3',
+            'provider' => 'Other',
+            'endpoint' => $storage->endpoint,
+            'region' => $storage->region ?: 'us-east-1',
+            'access_key_id' => $storage->key,
+            'secret_access_key' => $storage->secret,
+            'force_path_style' => $storage->usesPathStyleEndpoint() ? 'true' : 'false',
+            'no_check_bucket' => 'true',
+        ] : $storage->rcloneConfigOptions();
+        $env = [];
+        foreach ($options as $key => $value) {
+            $env['RCLONE_CONFIG_'.strtoupper($remote.'_'.$key)] = $value;
+        }
 
-        return [
-            $prefix.'TYPE' => 's3',
-            $prefix.'PROVIDER' => 'Other',
-            $prefix.'ENDPOINT' => $storage->endpoint,
-            $prefix.'REGION' => $storage->region ?: 'us-east-1',
-            $prefix.'ACCESS_KEY_ID' => $storage->key,
-            $prefix.'SECRET_ACCESS_KEY' => $storage->secret,
-            $prefix.'FORCE_PATH_STYLE' => $storage->usesPathStyleEndpoint() ? 'true' : 'false',
-        ];
+        return $env;
+    }
+
+    private function rclonePath(string $remote, S3Storage $storage, string $path): string
+    {
+        if (! $storage->isS3()) {
+            return $remote.substr($storage->rcloneRemotePath($path), strlen(S3Storage::RCLONE_REMOTE));
+        }
+
+        return $remote.($storage->skip_tls_verification ? ',override.no_check_certificate=true' : '').':'.$storage->bucket.'/'.$path;
     }
 
     public function forget(
-        Server $server, S3Storage $storage, string $path, string $password, string $name, int $deadline, array $ids,
+        Server $server, ?S3Storage $storage, string $path, string $password, string $name, int $deadline, array $ids,
     ): void {
         $listing = $this->run($server, $storage, $path, $password, $name, $deadline, ['snapshots', '--json']);
         $this->requireSuccess($listing);
@@ -116,65 +167,57 @@ class RunIncrementalVolumeBackup
         }
     }
 
-    public function prune(Server $server, S3Storage $storage, string $path, string $password, string $name, int $deadline): void
+    public function prune(Server $server, ?S3Storage $storage, string $path, string $password, string $name, int $deadline): void
     {
         $this->requireSuccess($this->run($server, $storage, $path, $password, $name, $deadline, ['prune']));
     }
 
-    public function expireWeek(Server $server, S3Storage $storage, string $path, string $name, int $deadline): void
-    {
-        if (! preg_match('~^data/coolify/backups/volumes/restic/[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}/[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}/[0-9a-f]{16}/[0-9]{4}-W[0-9]{2}$~D', $path)) {
-            throw new RuntimeException('Invalid weekly restic repository path.');
-        }
-
-        $this->requireSuccess($this->runContainer(
-            $server, $name, $deadline, $this->rcloneCredentials('SOURCE', $storage),
-            config('constants.coolify.rclone_image'), [
-                'rclone', '--config=/dev/null', '--s3-no-check-bucket', 'delete', 'source:'.$storage->bucket.'/'.$path,
-            ],
-        ));
-    }
-
-    private function repository(S3Storage $storage, string $path): string
-    {
-        if (! $storage->supportsIncrementalVolumeBackup()) {
-            throw new RuntimeException('Incremental backups require a base S3 endpoint with certificate verification enabled.');
-        }
-
-        return 's3:'.rtrim($storage->endpoint, '/').'/'.$storage->bucket.'/'.$path;
-    }
-
-    private function credentials(S3Storage $storage): array
-    {
-        return [
-            'AWS_ACCESS_KEY_ID' => $storage->key,
-            'AWS_SECRET_ACCESS_KEY' => $storage->secret,
-            'AWS_DEFAULT_REGION' => $storage->region ?: 'us-east-1',
-        ];
-    }
-
     private function run(
-        Server $server, S3Storage $storage, string $path, string $password, string $name, int $deadline,
-        array $arguments, ?string $volume = null,
-        string $verifySource = '', ?callable $wrap = null,
+        Server $server, ?S3Storage $storage, string $path, string $password, string $name, int $deadline,
+        array $arguments, ?string $source = null, bool $capture = false, string $verifySource = '',
+        ?callable $wrap = null, bool $createDirectory = false,
     ): ProcessResult {
-        $env = [
-            ...$this->credentials($storage),
-            'RESTIC_PASSWORD' => $password,
-            'RESTIC_REPOSITORY' => $this->repository($storage, $path),
-        ];
-        $lookup = $storage->usesPathStyleEndpoint() ? 'path' : 'auto';
+        self::validatePath($path, allowLegacy: $storage !== null);
+        $env = ['RESTIC_PASSWORD' => $password, 'RESTIC_REPOSITORY' => '/repository'];
+        $options = [];
+        $mount = $prepare = '';
+        $useRclone = false;
+        if ($source !== null) {
+            $this->validateSource($source);
+        }
+        if ($storage === null) {
+            [$mount, $prepare] = $this->localRepository($server, '/'.$path, $source, $createDirectory);
+            $mount .= ' --network none';
+        } elseif ($storage->isS3() && ! $storage->usesCurlTransfer() && ! $storage->skip_tls_verification) {
+            $env['RESTIC_REPOSITORY'] = 's3:'.rtrim($storage->endpoint, '/').'/'.$storage->bucket.'/'.$path;
+            $env['AWS_ACCESS_KEY_ID'] = $storage->key;
+            $env['AWS_SECRET_ACCESS_KEY'] = $storage->secret;
+            $env['AWS_DEFAULT_REGION'] = $storage->region ?: 'us-east-1';
+            $options = ['-o', 's3.connections=4', '-o', 's3.bucket-lookup='.($storage->usesPathStyleEndpoint() ? 'path' : 'auto')];
+        } else {
+            $useRclone = true;
+            $env += $this->rcloneCredentials('storage', $storage);
+            $env['RESTIC_REPOSITORY'] = 'rclone:'.$this->rclonePath('storage', $storage, $path);
+            $env['RCLONE_CONFIG'] = '/dev/null';
+        }
+
+        if ($capture) {
+            $mount .= str_starts_with($source, '/')
+                ? ' '.dockerReadOnlyFileMountOption(devHostDockerPath($server, $source), '/volume')
+                : ' --mount '.escapeshellarg("type=volume,source={$source},target=/volume,readonly,volume-nocopy");
+            $mount .= ' --cap-add=DAC_READ_SEARCH';
+        }
 
         return $this->runContainer(
             $server, $name, $deadline, $env, config('constants.coolify.restic_backup_image'),
-            ['restic', '--no-cache', '-o', 's3.connections=4', '-o', 's3.bucket-lookup='.$lookup, ...$arguments],
-            $volume, $verifySource, $wrap,
+            ['restic', '--no-cache', ...$options, ...$arguments],
+            $mount, $verifySource."\n".$prepare, $wrap, $useRclone,
         );
     }
 
     private function runContainer(
         Server $server, string $name, int $deadline, array $env, string $image, array $arguments,
-        ?string $volume = null, string $verifySource = '', ?callable $wrap = null,
+        string $mount, string $prepare, ?callable $wrap = null, bool $useRclone = false,
     ): ProcessResult {
         $seconds = $deadline - time();
         if ($seconds < 1) {
@@ -190,27 +233,40 @@ class RunIncrementalVolumeBackup
         }
 
         $docker = $server->isNonRoot() ? 'sudo docker' : 'docker';
+        $toolContainer = escapeshellarg($name.'-rclone');
         $name = escapeshellarg($name);
         $image = escapeshellarg($image);
-        $mount = $volume === null ? '' : ' -v '.escapeshellarg($volume.':/volume:ro').' --cap-add=DAC_OVERRIDE';
+        $cleanupTools = '';
+        if ($useRclone) {
+            // Docker seeds this anonymous volume with the pinned image's rclone binary at create time.
+            $prepare .= "\n{$docker} create --name {$toolContainer} --network none --read-only --cap-drop=ALL -v /usr/local/bin "
+                .escapeshellarg(RcloneTransfer::image()).' version >/dev/null';
+            $mount .= " --volumes-from {$toolContainer}:ro";
+            $cleanupTools = "{$docker} rm -fv {$toolContainer} >/dev/null 2>&1 || true;";
+        }
         $entrypoint = escapeshellarg(array_shift($arguments));
         $command = implode(' ', array_map(escapeshellarg(...), $arguments));
-        $run = "timeout -k 5s {$seconds}s {$docker} run --rm --name {$name} --read-only"
+        $run = "{$docker} run --rm --sig-proxy=false --name {$name} --read-only"
             .' --tmpfs /tmp:rw,noexec,nosuid,nodev,size=512m --cap-drop=ALL --security-opt=no-new-privileges'
             .' --env-file "$envfile"'.$mount." --entrypoint {$entrypoint} {$image} {$command}";
+        // A stopped-container wrapper must get control back after a timed-out helper so it can restart the workload.
+        $run = 'remaining=$((deadline - $(date +%s))); [ "$remaining" -gt 0 ] || exit 124; timeout -k 2s "${remaining}s" '.$run;
         if ($wrap) {
             $run = $wrap($run);
         }
+        $prepare = escapeshellarg("set -eu\n".$prepare);
         $script = <<<SH
             set -eu
             umask 077
             envfile=\$(mktemp)
             export envfile
-            cleanup() { {$docker} rm -f {$name} >/dev/null 2>&1 || true; rm -f "\$envfile"; }
+            cleanup() { {$docker} rm -f {$name} >/dev/null 2>&1 || true; {$cleanupTools} rm -f "\$envfile"; }
             trap cleanup EXIT
             trap 'exit 143' HUP INT TERM
             cat > "\$envfile"
-            {$verifySource}
+            deadline=\$((\$(date +%s) + {$seconds}))
+            export deadline
+            timeout -k 2s {$seconds}s sh -c {$prepare}
             {$run}
             SH;
         $ssh = SshMultiplexingHelper::generateSshStdinCommand(
@@ -218,8 +274,72 @@ class RunIncrementalVolumeBackup
         );
         $result = runSshProcess($ssh, $seconds + 14, $input);
         SshMultiplexingHelper::noticeHostKeyMismatch($server, $result);
+        // GNU timeout reports 137 when the helper ignores TERM and the kill-after timer fires.
+        if ($result->exitCode() === 124 || ($result->exitCode() === 137 && time() >= $deadline)) {
+            throw new RuntimeException('The volume backup reached its time limit.', 124);
+        }
 
         return $result;
+    }
+
+    private function validateSource(string $source): void
+    {
+        if (str_starts_with($source, '/')) {
+            if (preg_match('~(?:^|/)(?:\.|\.\.)(?:/|$)|[,:\"\x00-\x1f\x7f]|//~', $source)) {
+                throw new RuntimeException('Invalid backup source path.');
+            }
+        } elseif (! preg_match('~^[a-zA-Z0-9][a-zA-Z0-9._-]*$~D', $source)) {
+            throw new RuntimeException('Invalid backup volume name.');
+        }
+    }
+
+    /** @return array{string, string} Docker mount option and host-side preflight command. */
+    private function localRepository(Server $server, string $repository, ?string $source = null, bool $create = false, bool $readOnly = false): array
+    {
+        $sudo = $server->isNonRoot() ? 'sudo ' : '';
+        $repo = escapeshellarg($repository);
+        $check = '';
+        if ($source !== null) {
+            if (str_starts_with($source, '/')) {
+                if (str_starts_with($repository.'/', rtrim($source, '/').'/')) {
+                    throw new RuntimeException('Local repository is inside the backup source.');
+                }
+                $check = 'source_path=$(realpath '.escapeshellarg($source).')';
+            } else {
+                // For bind-backed named volumes the actual source is the driver's device, outside its mountpoint.
+                $format = '{{if and .Options (index .Options "device")}}{{index .Options "device"}}{{else}}{{.Mountpoint}}{{end}}';
+                $check = 'source_path=$(docker volume inspect --format '.escapeshellarg($format).' '.escapeshellarg($source).')';
+            }
+            $check .= <<<'SH'
+
+                [ -n "$source_path" ]
+                case "$source_path" in /*) case "$repo/" in "${source_path%/}/"*) exit 1 ;; esac ;; esac
+                SH;
+        }
+        $finish = $create ? 'umask 077; mkdir -p "$repo"' : 'test -d "$repo"';
+
+        // Check before creating anything. realpath alone cannot identify a bind alias of a repository ancestor.
+        $script = <<<SH
+            set -eu
+            repo={$repo}
+            source_path=''
+            {$check}
+            ancestor="\$repo"
+            while [ "\$ancestor" != / ]; do
+                [ ! -L "\$ancestor" ] || exit 1
+                if [ -n "\$source_path" ] && [ "\$source_path" -ef "\$ancestor" ]; then exit 1; fi
+                ancestor=\${ancestor%/*}
+                [ -n "\$ancestor" ] || ancestor=/
+            done
+            {$finish}
+            SH;
+
+        $hostPath = devHostDockerPath($server, $repository);
+
+        return [
+            ' --mount '.escapeshellarg("type=bind,source={$hostPath},target=/repository".($readOnly ? ',readonly' : '')),
+            $sudo.'sh -c '.escapeshellarg($script),
+        ];
     }
 
     private function requireSuccess(ProcessResult $result): void

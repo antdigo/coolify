@@ -26,7 +26,8 @@ use RuntimeException;
     properties: [
         new OA\Property(property: 'frequency', type: 'string', maxLength: 255, example: '0 2 * * *'),
         new OA\Property(property: 'enabled', type: 'boolean', default: true),
-        new OA\Property(property: 'backup_mode', type: 'string', default: ScheduledVolumeBackup::MODE_FULL, enum: [ScheduledVolumeBackup::MODE_FULL, ScheduledVolumeBackup::MODE_INCREMENTAL], description: 'Full archives or incremental snapshots. Incremental mode requires save_s3 and destinations that use the S3 protocol.'),
+        new OA\Property(property: 'backup_mode', type: 'string', default: ScheduledVolumeBackup::MODE_FULL, enum: [ScheduledVolumeBackup::MODE_FULL, ScheduledVolumeBackup::MODE_INCREMENTAL], description: 'Create a full archive on every run, or store incremental snapshots locally, remotely, or both.'),
+        new OA\Property(property: 'full_backup_frequency', type: 'string', default: 'once', enum: ScheduledVolumeBackup::FULL_BACKUP_FREQUENCIES, description: 'When incremental backups start a new full backup. Applies only to incremental mode.'),
         new OA\Property(property: 'save_s3', type: 'boolean', default: false),
         new OA\Property(property: 'disable_local_backup', type: 'boolean', default: false),
         new OA\Property(property: 'stop_during_backup', type: 'boolean', default: false, description: 'Stop the resource containers during the backup. Needs a token with the deploy permission.'),
@@ -34,10 +35,10 @@ use RuntimeException;
         new OA\Property(property: 's3_storage_uuids', type: 'array', items: new OA\Items(type: 'string'), description: 'UUIDs of every S3 storage the backup is uploaded to. When s3_storage_uuid is also sent, it must be in this list and becomes the primary destination; otherwise the first entry is the primary destination. save_s3 requires at least one destination.'),
         new OA\Property(property: 'retention_amount_locally', type: 'integer', default: 7, minimum: 0, maximum: 10000),
         new OA\Property(property: 'retention_days_locally', type: 'integer', default: 0, maximum: 2147483647, minimum: 0),
-        new OA\Property(property: 'retention_max_storage_locally', type: 'number', format: 'float', default: 0, maximum: 9999999999, minimum: 0),
+        new OA\Property(property: 'retention_max_storage_locally', description: 'Maximum local archive storage in GB. Applies to full archives only.', type: 'number', format: 'float', default: 0, maximum: 9999999999, minimum: 0),
         new OA\Property(property: 'retention_amount_s3', type: 'integer', default: 7, minimum: 0, maximum: 10000),
         new OA\Property(property: 'retention_days_s3', type: 'integer', default: 0, maximum: 2147483647, minimum: 0),
-        new OA\Property(property: 'retention_max_storage_s3', type: 'number', format: 'float', default: 0, maximum: 9999999999, minimum: 0),
+        new OA\Property(property: 'retention_max_storage_s3', description: 'Maximum remote archive storage in GB. Applies to full archives only.', type: 'number', format: 'float', default: 0, maximum: 9999999999, minimum: 0),
         new OA\Property(property: 'timeout', type: 'integer', default: ScheduledVolumeBackup::DEFAULT_TIMEOUT, minimum: 60, maximum: 36000),
         new OA\Property(property: 'missing_backup_notification_days', type: 'integer', description: 'Alert after this many days without an execution; 0 disables alerts', default: 0, minimum: 0, maximum: 365),
     ],
@@ -46,7 +47,7 @@ use RuntimeException;
 )]
 #[OA\Schema(
     schema: 'VolumeBackupScheduleResponse',
-    required: ['uuid', 'storage_uuid', 'storage_type', 'frequency', 'enabled', 'backup_mode', 'save_s3', 'disable_local_backup', 'stop_during_backup', 'retention_amount_locally', 'retention_days_locally', 'retention_max_storage_locally', 'retention_amount_s3', 'retention_days_s3', 'retention_max_storage_s3', 'timeout', 'missing_backup_notification_days'],
+    required: ['uuid', 'storage_uuid', 'storage_type', 'frequency', 'enabled', 'backup_mode', 'full_backup_frequency', 'save_s3', 'disable_local_backup', 'stop_during_backup', 'retention_amount_locally', 'retention_days_locally', 'retention_max_storage_locally', 'retention_amount_s3', 'retention_days_s3', 'retention_max_storage_s3', 'timeout', 'missing_backup_notification_days'],
     properties: [
         new OA\Property(property: 'uuid', type: 'string'),
         new OA\Property(property: 'message', type: 'string', description: 'Only in the response of a create or replace.'),
@@ -55,6 +56,7 @@ use RuntimeException;
         new OA\Property(property: 'frequency', type: 'string'),
         new OA\Property(property: 'enabled', type: 'boolean'),
         new OA\Property(property: 'backup_mode', type: 'string', enum: [ScheduledVolumeBackup::MODE_FULL, ScheduledVolumeBackup::MODE_INCREMENTAL]),
+        new OA\Property(property: 'full_backup_frequency', type: 'string', default: 'once', enum: ScheduledVolumeBackup::FULL_BACKUP_FREQUENCIES, description: 'When incremental backups start a new full backup. Applies only to incremental mode.'),
         new OA\Property(property: 'save_s3', type: 'boolean'),
         new OA\Property(property: 'disable_local_backup', type: 'boolean'),
         new OA\Property(property: 'stop_during_backup', type: 'boolean'),
@@ -62,10 +64,10 @@ use RuntimeException;
         new OA\Property(property: 's3_storage_uuids', type: 'array', items: new OA\Items(type: 'string'), description: 'Every S3 destination, primary first.'),
         new OA\Property(property: 'retention_amount_locally', type: 'integer'),
         new OA\Property(property: 'retention_days_locally', type: 'integer'),
-        new OA\Property(property: 'retention_max_storage_locally', type: 'number', format: 'float'),
+        new OA\Property(property: 'retention_max_storage_locally', description: 'Maximum local archive storage in GB. Applies to full archives only.', type: 'number', format: 'float'),
         new OA\Property(property: 'retention_amount_s3', type: 'integer'),
         new OA\Property(property: 'retention_days_s3', type: 'integer'),
-        new OA\Property(property: 'retention_max_storage_s3', type: 'number', format: 'float'),
+        new OA\Property(property: 'retention_max_storage_s3', description: 'Maximum remote archive storage in GB. Applies to full archives only.', type: 'number', format: 'float'),
         new OA\Property(property: 'timeout', type: 'integer'),
         new OA\Property(property: 'missing_backup_notification_days', type: 'integer'),
     ],
@@ -203,6 +205,7 @@ class VolumeBackupsController extends Controller
         $validator = customApiValidator($request->all(), [
             'frequency' => 'required|string|max:255',
             'enabled' => 'boolean',
+            'full_backup_frequency' => 'in:'.implode(',', ScheduledVolumeBackup::FULL_BACKUP_FREQUENCIES),
             'backup_mode' => 'in:'.ScheduledVolumeBackup::MODE_FULL.','.ScheduledVolumeBackup::MODE_INCREMENTAL,
             'save_s3' => 'boolean',
             'disable_local_backup' => 'boolean',
@@ -224,6 +227,7 @@ class VolumeBackupsController extends Controller
             'frequency',
             'enabled',
             'backup_mode',
+            'full_backup_frequency',
             'save_s3',
             'disable_local_backup',
             'stop_during_backup',
@@ -249,9 +253,6 @@ class VolumeBackupsController extends Controller
 
         $incremental = $request->input('backup_mode') === ScheduledVolumeBackup::MODE_INCREMENTAL;
         $saveToS3 = $request->boolean('save_s3');
-        if ($incremental && ! $saveToS3) {
-            $errors->add('save_s3', 'Incremental backups require S3 storage.');
-        }
         if ($request->boolean('disable_local_backup') && ! $saveToS3) {
             $errors->add('disable_local_backup', 'Local backups can only be disabled when S3 backups are enabled.');
         }
@@ -268,14 +269,14 @@ class VolumeBackupsController extends Controller
                 ->whereIn('uuid', $uuids->all())
                 ->get()
                 ->filter(fn (S3Storage $storage) => ! $incremental || $storage->supportsIncrementalVolumeBackup())
-                ->sortBy(fn (S3Storage $s3Storage): int => $s3Storage->uuid === $primaryUuid ? 0 : 1)
+                ->sortBy(fn (S3Storage $s3Storage): int => $s3Storage->uuid === $primaryUuid ? -1 : $uuids->search($s3Storage->uuid, strict: true))
                 ->values();
 
             if ($hasList && filled($primaryUuid) && ! $uuids->contains($primaryUuid)) {
                 $errors->add('s3_storage_uuid', 'The s3_storage_uuid must be one of the s3_storage_uuids.');
             } elseif ($uuids->isEmpty() || $s3Storages->count() !== $uuids->count()) {
                 $errors->add($hasList ? 's3_storage_uuids' : 's3_storage_uuid', $incremental
-                    ? 'Select team S3 destinations with a base endpoint and certificate verification enabled.'
+                    ? 'Select compatible remote storages owned by your team.'
                     : 'Select a usable S3 storage owned by your team.');
             }
         }
@@ -311,6 +312,7 @@ class VolumeBackupsController extends Controller
             'frequency' => $request->string('frequency')->toString(),
             'enabled' => $request->boolean('enabled', true),
             'backup_mode' => $request->input('backup_mode', ScheduledVolumeBackup::MODE_FULL),
+            'full_backup_frequency' => $request->input('full_backup_frequency', 'once'),
             'save_s3' => $saveToS3,
             'disable_local_backup' => $saveToS3 && $request->boolean('disable_local_backup'),
             'stop_during_backup' => $request->boolean('stop_during_backup'),
@@ -567,6 +569,7 @@ class VolumeBackupsController extends Controller
             'frequency' => $backup->frequency,
             'enabled' => $backup->enabled,
             'backup_mode' => $backup->backup_mode,
+            'full_backup_frequency' => $backup->full_backup_frequency,
             'save_s3' => $backup->save_s3,
             'disable_local_backup' => $backup->disable_local_backup,
             'stop_during_backup' => $backup->stop_during_backup,

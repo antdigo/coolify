@@ -4,7 +4,6 @@ namespace App\Models;
 
 use App\Traits\HasS3Replicas;
 use App\Traits\RecordsWorkerHost;
-use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 
@@ -21,6 +20,8 @@ class ScheduledVolumeBackupExecution extends BaseModel
         'backup_mode',
         'snapshot_id',
         'source_incomplete',
+        'local_repository',
+        'local_prune_pending',
         'repository_path',
         's3_storage_id',
         'status',
@@ -43,6 +44,8 @@ class ScheduledVolumeBackupExecution extends BaseModel
     {
         return [
             'source_incomplete' => 'boolean',
+            'local_repository' => 'boolean',
+            'local_prune_pending' => 'boolean',
             'size' => 'integer',
             'finished_at' => 'datetime',
             'stop_container_ids' => 'array',
@@ -63,29 +66,26 @@ class ScheduledVolumeBackupExecution extends BaseModel
 
     public function hasUsablePrimarySnapshot(): bool
     {
-        return $this->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL
-            && ! $this->source_incomplete
-            && filled($this->snapshot_id)
-            && ! $this->stop_recovery_pending
-            && $this->s3Replicas->contains(fn (VolumeBackupS3Replica $replica): bool => $replica->s3_uploaded === true && ! $replica->s3_storage_deleted && $replica->s3_storage_id === $this->s3_storage_id);
+        if ($this->backup_mode !== ScheduledVolumeBackup::MODE_INCREMENTAL || $this->source_incomplete
+            || blank($this->snapshot_id) || $this->stop_recovery_pending) {
+            return false;
+        }
+        if ($this->local_repository) {
+            return ! $this->local_storage_deleted;
+        }
+
+        return $this->s3_storage_id !== null && $this->s3Replicas->contains(fn (VolumeBackupS3Replica $replica): bool => $replica->s3_storage_id === $this->s3_storage_id && $replica->s3_uploaded === true && ! $replica->s3_storage_deleted);
     }
 
     public function canRetryDelivery(): bool
     {
-        return $this->status === 'success' && $this->hasUsablePrimarySnapshot()
-            && $this->s3Replicas->contains(fn (VolumeBackupS3Replica $replica): bool => $replica->s3_uploaded !== true && ! $replica->s3_storage_deleted && $replica->s3_storage_id !== null && ! $this->replicaPastLifecycle($replica));
+        return in_array($this->status, ['success', 'failed'], true) && $this->hasUsablePrimarySnapshot() && $this->hasPendingDeliveries();
     }
 
-    public function replicaPastLifecycle(VolumeBackupS3Replica $replica): bool
+    public function hasPendingDeliveries(): bool
     {
-        $days = config('constants.coolify.restic_backup_replica_lifetime_days');
-        if ($days <= 0 || $replica->s3_storage_id === $this->s3_storage_id
-            || ! preg_match('~/(\d{4})-W(\d{2})$~D', (string) $this->repository_path, $week)) {
-            return false;
-        }
-
-        return CarbonImmutable::now('UTC')->setISODate((int) $week[1], (int) $week[2])
-            ->startOfDay()->addDays($days)->isPast();
+        return $this->s3Replicas->contains(fn (VolumeBackupS3Replica $replica): bool => $replica->s3_uploaded !== true
+            && ! $replica->s3_storage_deleted && $replica->s3_storage_id !== null);
     }
 
     public function hasPendingRecovery(): bool

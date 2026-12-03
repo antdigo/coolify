@@ -497,20 +497,39 @@ it('accepts a prefix-scoped S3 destination for incremental volume backups', func
         ->assertOk()->assertJsonPath('backup_mode', 'incremental')->assertJsonPath('stop_during_backup', false);
 });
 
-it('rejects incremental volume backup schedules without usable S3 destinations', function () {
+it('uses the first submitted remote storage as primary unless a primary is named', function () {
+    $second = $this->s3Storage->replicate(['uuid']);
+    $second->name = 'Second';
+    $second->save();
+    $third = $this->s3Storage->replicate(['uuid']);
+    $third->name = 'Third';
+    $third->save();
     $path = "/api/v1/applications/{$this->application->uuid}/storages/{$this->volume->uuid}/backups";
-    $this->withHeaders($this->headers)->putJson($path, [
-        'frequency' => 'daily',
-        'backup_mode' => 'incremental',
-    ])->assertUnprocessable()->assertJsonValidationErrors('save_s3');
+    $destinations = [$third->uuid, $second->uuid, $this->s3Storage->uuid];
+    $schedule = ['frequency' => 'daily', 'backup_mode' => 'incremental', 'save_s3' => true, 's3_storage_uuids' => $destinations];
+
+    $this->withHeaders($this->headers)->putJson($path, $schedule)
+        ->assertCreated()->assertJsonPath('s3_storage_uuids', $destinations);
+    $this->withHeaders($this->headers)->getJson($path)->assertJsonPath('s3_storage_uuid', $third->uuid);
+    $this->withHeaders($this->headers)->putJson($path, [...$schedule, 's3_storage_uuid' => $second->uuid])
+        ->assertOk()->assertJsonPath('s3_storage_uuids', [$second->uuid, $third->uuid, $this->s3Storage->uuid]);
+    $this->withHeaders($this->headers)->getJson($path)->assertJsonPath('s3_storage_uuid', $second->uuid);
+});
+
+it('saves monthly local snapshots and can stream them to a validated remote storage', function () {
+    $path = "/api/v1/applications/{$this->application->uuid}/storages/{$this->volume->uuid}/backups";
+    $schedule = ['frequency' => 'daily', 'backup_mode' => 'incremental', 'full_backup_frequency' => 'monthly'];
+
+    $this->withHeaders($this->headers)->putJson($path, $schedule)
+        ->assertCreated()->assertJsonPath('save_s3', false);
+    $this->withHeaders($this->headers)->getJson($path)->assertOk()
+        ->assertJsonPath('full_backup_frequency', 'monthly');
 
     $this->s3Storage->forceFill(['type' => 'webdav'])->save();
     $this->withHeaders($this->headers)->putJson($path, [
-        'frequency' => 'daily',
-        'backup_mode' => 'incremental',
-        'save_s3' => true,
-        's3_storage_uuid' => $this->s3Storage->uuid,
-    ])->assertUnprocessable()->assertJsonValidationErrors('s3_storage_uuid');
+        ...$schedule, 'save_s3' => true, 'disable_local_backup' => true, 's3_storage_uuid' => $this->s3Storage->uuid,
+    ])->assertOk()->assertJsonPath('disable_local_backup', true);
 
-    expect($this->volume->scheduledBackups()->exists())->toBeFalse();
+    $this->withHeaders($this->headers)->putJson($path, [...$schedule, 'full_backup_frequency' => 'hourly'])
+        ->assertUnprocessable()->assertJsonValidationErrors('full_backup_frequency');
 });

@@ -1202,7 +1202,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                                "description": "Full archives on every run or incremental snapshots."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -1212,6 +1212,16 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "once",
+                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -1231,7 +1241,8 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum local archive storage in GB. Applies to full archives only."
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -1246,7 +1257,8 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -1675,7 +1687,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                                "description": "Full archives on every run or incremental snapshots."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -1685,6 +1697,16 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "once",
+                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -1704,7 +1726,8 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum local archive storage in GB. Applies to full archives only."
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -1719,7 +1742,8 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -2239,7 +2263,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                                "description": "Full archives on every run or incremental snapshots."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -2249,6 +2273,16 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "once",
+                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -2268,7 +2302,8 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum local archive storage in GB. Applies to full archives only."
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -2283,7 +2318,8 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -2813,7 +2849,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                                "description": "Full archives on every run or incremental snapshots."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -2823,6 +2859,16 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "once",
+                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -2842,7 +2888,8 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum local archive storage in GB. Applies to full archives only."
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -2857,7 +2904,8 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -3375,7 +3423,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                                "description": "Full archives on every run or incremental snapshots."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -3385,6 +3433,16 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "once",
+                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -3404,7 +3462,8 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum local archive storage in GB. Applies to full archives only."
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -3419,7 +3478,8 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -3949,7 +4009,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                                "description": "Full archives on every run or incremental snapshots."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -3959,6 +4019,16 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "once",
+                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -3978,7 +4048,8 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum local archive storage in GB. Applies to full archives only."
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -3993,7 +4064,8 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -4499,7 +4571,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                                "description": "Full archives on every run or incremental snapshots."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -4509,6 +4581,16 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "once",
+                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -4528,7 +4610,8 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum local archive storage in GB. Applies to full archives only."
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -4543,7 +4626,8 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -5049,7 +5133,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                                "description": "Full archives on every run or incremental snapshots."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -5059,6 +5143,16 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "once",
+                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -5078,7 +5172,8 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum local archive storage in GB. Applies to full archives only."
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -5093,7 +5188,8 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -5587,7 +5683,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                                "description": "Full archives on every run or incremental snapshots."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -5597,6 +5693,16 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "once",
+                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -5616,7 +5722,8 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum local archive storage in GB. Applies to full archives only."
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -5631,7 +5738,8 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -6131,7 +6239,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                                "description": "Full archives on every run or incremental snapshots."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -6141,6 +6249,16 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "once",
+                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -6160,7 +6278,8 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum local archive storage in GB. Applies to full archives only."
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -6175,7 +6294,8 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",
@@ -6645,7 +6765,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Incremental backups require save_s3 and destinations that use the S3 protocol."
+                                "description": "Full archives on every run or incremental snapshots."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -6655,6 +6775,16 @@
                             },
                             "frequency": {
                                 "type": "string"
+                            },
+                            "full_backup_frequency": {
+                                "type": "string",
+                                "enum": [
+                                    "once",
+                                    "weekly",
+                                    "monthly"
+                                ],
+                                "default": "once",
+                                "description": "When incremental backups start a new full backup. Applies only to incremental mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -6674,7 +6804,8 @@
                             "retention_local_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum local archive storage in GB. Applies to full archives only."
                             },
                             "retention_s3_amount": {
                                 "type": "integer",
@@ -6689,7 +6820,8 @@
                             "retention_s3_max_storage": {
                                 "type": "number",
                                 "minimum": 0,
-                                "maximum": 9999999999
+                                "maximum": 9999999999,
+                                "description": "Maximum remote archive storage in GB. Applies to full archives only."
                             },
                             "s3_storage": {
                                 "description": "Name of the S3 storage, or a list of names. The first one is the primary destination.",

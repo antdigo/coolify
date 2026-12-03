@@ -601,7 +601,6 @@ test('execution tooltips show the S3 storage of each run and no icon for local-o
 });
 
 test('service execution details show the repository and each incremental snapshot', function () {
-    config(['constants.coolify.restic_backup_replica_lifetime_days' => 30]);
     $storage = S3Storage::create(['key' => 'key', 'secret' => 'secret', 'region' => 'us-east-1', 'endpoint' => 'https://s3.example.com', 'team_id' => $this->teamA->id, 'name' => 'Snapshot replica', 'bucket' => 'replica']);
     $volume = $this->ownServiceDatabase->persistentStorages()->create(['name' => 'snapshot-data', 'mount_path' => '/data']);
     $backup = $volume->scheduledBackups()->create(['team_id' => $this->teamA->id, 'frequency' => 'daily']);
@@ -610,6 +609,8 @@ test('service execution details show the repository and each incremental snapsho
         'status' => 'success',
         'snapshot_id' => str_repeat('c', 64),
         'repository_path' => 'volume-backups/service-repository/2022-W01',
+        'local_repository' => true,
+        'local_storage_deleted' => false,
         'size' => 1024,
     ]);
     $execution->forceFill(['created_at' => '2022-01-03 12:00:00'])->save();
@@ -619,9 +620,9 @@ test('service execution details show the repository and each incremental snapsho
         ->call('openExecution', $execution->uuid)
         ->assertDontSee('Download backup');
 
-    expect($component->html())->toContain(str_repeat('c', 64), 'volume-backups/service-repository/2022-W01', 'Snapshot replica', 'Availability unverified', str_repeat('d', 64));
+    expect($component->html())->toContain(str_repeat('c', 64), 'volume-backups/service-repository/2022-W01', 'Snapshot replica', 'Local repository', 'Delivered', str_repeat('d', 64));
 
     Livewire::test(VolumeBackups::class, ['storage' => $volume, 'resource' => $this->ownService, 'section' => 'executions'])
-        ->assertSee('Availability unverified')
+        ->assertSee('delivered')
         ->assertSee(str_repeat('d', 64));
 });

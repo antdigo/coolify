@@ -3,6 +3,7 @@
 namespace App\Livewire\Project\Shared\Storages;
 
 use App\Actions\Shared\DeleteScheduledVolumeBackup;
+use App\Actions\Shared\PruneVolumeBackupSnapshots;
 use App\Jobs\VolumeBackupJob;
 use App\Jobs\VolumeBackupRecoveryJob;
 use App\Models\Application;
@@ -49,7 +50,7 @@ class VolumeBackups extends Component
 
     public bool $disableLocalBackup = false;
 
-    public string $backupMode = ScheduledVolumeBackup::MODE_FULL;
+    public string $fullBackupFrequency = 'every_run';
 
     public bool $keepContainersRunning = true;
 
@@ -107,7 +108,7 @@ class VolumeBackups extends Component
             'enabled' => ['required', 'boolean'],
             'saveToS3' => ['required', 'boolean'],
             'disableLocalBackup' => ['required', 'boolean'],
-            'backupMode' => ['required', 'in:'.ScheduledVolumeBackup::MODE_FULL.','.ScheduledVolumeBackup::MODE_INCREMENTAL],
+            'fullBackupFrequency' => ['required', 'in:every_run,'.implode(',', ScheduledVolumeBackup::FULL_BACKUP_FREQUENCIES)],
             'keepContainersRunning' => ['required', 'boolean'],
             's3StorageIds' => ['array'],
             'retentionAmountLocally' => ['required', 'integer', 'min:0', 'max:10000'],
@@ -125,7 +126,9 @@ class VolumeBackups extends Component
     {
         $this->authorize('view', $this->resource);
         $this->backup = $this->storage->scheduledBackups()->first();
-        $this->backupMode = $this->backup?->backup_mode ?? ScheduledVolumeBackup::MODE_FULL;
+        if ($this->backup?->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
+            $this->fullBackupFrequency = $this->backup->full_backup_frequency;
+        }
         $this->availableS3Storages = $this->selectableS3Storages()->orderBy('name')->get();
         $server = $this->backup?->server() ?? data_get($this->resource, 'destination.server');
         $this->timezone = data_get($server, 'settings.server_timezone', 'Instance timezone');
@@ -173,12 +176,9 @@ class VolumeBackups extends Component
         $this->instantSave();
     }
 
-    public function updatedBackupMode(): void
+    public function updatedFullBackupFrequency(): void
     {
         $this->availableS3Storages = $this->selectableS3Storages()->orderBy('name')->get();
-        if ($this->backupMode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
-            $this->s3StorageIds = $this->selectedS3Storages()->filter(fn (S3Storage $storage) => $storage->supportsIncrementalVolumeBackup())->pluck('id')->all();
-        }
     }
 
     public function updatedS3StorageIds(): void
@@ -196,12 +196,6 @@ class VolumeBackups extends Component
     public function toggleS3(): void
     {
         $this->authorize('manageBackups', $this->resource);
-
-        if ($this->saveToS3 && $this->backupMode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
-            $this->addError('saveToS3', 'Incremental backups require S3 storage.');
-
-            return;
-        }
 
         if (! $this->saveToS3 && $this->selectedS3Storages()->isEmpty()) {
             $this->dispatch('error', 'Select a usable S3 storage before enabling S3 backups.');
@@ -307,7 +301,8 @@ class VolumeBackups extends Component
         $this->authorize('delete', $this->resource);
 
         $deletedCount = $this->backup?->executions()
-            ->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)
+            ->where(fn ($query) => $query->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)
+                ->orWhereNull('snapshot_id'))
             ->where('status', 'failed')
             ->where('stop_recovery_pending', false)
             ->where('s3_cleanup_pending', false)
@@ -327,7 +322,10 @@ class VolumeBackups extends Component
         $this->authorize('delete', $this->resource);
 
         $deletedCount = $this->backup?->executions()
-            ->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)
+            ->where('status', '!=', 'running')
+            ->where('local_prune_pending', false)
+            ->whereDoesntHave('s3Replicas', fn ($query) => $query->where('prune_pending', true)
+                ->orWhere(fn ($query) => $query->whereNotNull('snapshot_id')->where('s3_storage_deleted', false)))
             ->where('local_storage_deleted', true)
             ->where('stop_recovery_pending', false)
             ->where('s3_cleanup_pending', false)
@@ -419,30 +417,47 @@ class VolumeBackups extends Component
         }
 
         $execution = $this->backup?->executions()->whereKey($executionId)->first();
-        if (! $execution || $execution->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
+        if (! $execution) {
             $this->dispatch('error', 'Backup archive not found.');
 
             return false;
         }
 
-        if ($execution->status === 'running' || $execution->stop_recovery_pending || $execution->s3_cleanup_pending) {
-            $this->dispatch('error', 'Wait for the backup and recovery operations to finish before deleting it.');
+        $lock = Cache::lock(VolumeBackupJob::lockKey($this->backup->id), $this->backup->timeout + 300);
+        if (! $lock->get()) {
+            $this->dispatch('error', 'Wait for the running backup operation to finish.');
 
             return false;
         }
-
         try {
-            $server = $this->backup->server();
-            if (! $execution->local_storage_deleted && filled($execution->filename)) {
-                if (! $server) {
-                    throw new \RuntimeException('The server is unavailable.');
-                }
+            $execution->refresh();
+            if ($execution->status === 'running' || $execution->stop_recovery_pending || $execution->s3_cleanup_pending) {
+                $this->dispatch('error', 'Wait for the backup and recovery operations to finish before deleting it.');
 
-                deleteBackupsLocally($execution->filename, $server, throwError: true);
+                return false;
             }
 
-            if ($this->delete_backup_s3) {
-                $execution->deleteS3Copies();
+            $server = $this->backup->server();
+            if ($execution->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
+                if ($execution->snapshot_id && ($execution->local_repository || $this->delete_backup_s3)) {
+                    if (! $server) {
+                        throw new \RuntimeException('The server is unavailable for snapshot removal.');
+                    }
+                    app(PruneVolumeBackupSnapshots::class)->handle($this->backup, $server, 'volume-backup-'.$execution->uuid,
+                        time() + $this->backup->timeout, $execution->local_repository, $this->delete_backup_s3, $execution->id);
+                }
+            } else {
+                if (! $execution->local_storage_deleted && filled($execution->filename)) {
+                    if (! $server) {
+                        throw new \RuntimeException('The server is unavailable.');
+                    }
+
+                    deleteBackupsLocally($execution->filename, $server, throwError: true);
+                }
+
+                if ($this->delete_backup_s3) {
+                    $execution->deleteS3Copies();
+                }
             }
 
             $execution->delete();
@@ -454,6 +469,8 @@ class VolumeBackups extends Component
             $this->dispatch('error', 'Failed to delete backup: '.$exception->getMessage());
 
             return false;
+        } finally {
+            $lock->release();
         }
     }
 
@@ -463,15 +480,11 @@ class VolumeBackups extends Component
 
         return view('livewire.project.shared.storages.volume-backups', [
             'executions' => $executions ?? collect(),
-            'hasArchiveExecutions' => in_array($this->section, ['executions', 'danger'], true)
-                && $this->backup?->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)->exists(),
-            'hasSnapshotExecutions' => $this->section === 'danger'
-                && $this->backup?->executions()->whereNotNull('snapshot_id')->exists(),
             'latestExecution' => $this->backup?->executions()->first(),
             's3Downloads' => $this->s3BackupDownloadsEnabled(),
             'deleteScheduleCheckboxes' => [
-                ['id' => 'delete_associated_backups_locally', 'label' => 'Delete all local archives created by this schedule.'],
-                ['id' => 'delete_associated_backups_s3', 'label' => 'Delete all S3 archives created by this schedule.'],
+                ['id' => 'delete_associated_backups_locally', 'label' => 'Delete all local backups created by this schedule.'],
+                ['id' => 'delete_associated_backups_s3', 'label' => 'Delete all remote backups created by this schedule.'],
             ],
         ]);
     }
@@ -486,12 +499,6 @@ class VolumeBackups extends Component
             return false;
         }
 
-        if ($this->backupMode === ScheduledVolumeBackup::MODE_INCREMENTAL && ! $this->saveToS3) {
-            $this->addError('saveToS3', 'Incremental backups require S3 storage.');
-
-            return false;
-        }
-
         if ($this->saveToS3) {
             $selectedStorages = $this->selectedS3Storages();
             if ($selectedStorages->isEmpty()) {
@@ -499,9 +506,9 @@ class VolumeBackups extends Component
 
                 return false;
             }
-            if ($this->backupMode === ScheduledVolumeBackup::MODE_INCREMENTAL
+            if ($this->fullBackupFrequency !== 'every_run'
                 && $selectedStorages->contains(fn (S3Storage $storage) => ! $storage->supportsIncrementalVolumeBackup())) {
-                $this->addError('s3StorageIds', 'Incremental backups require destinations that use the S3 protocol.');
+                $this->addError('s3StorageIds', 'Select a compatible remote storage for incremental backups.');
 
                 return false;
             }
@@ -523,7 +530,8 @@ class VolumeBackups extends Component
             'team_id' => $this->resourceTeamId(),
             'frequency' => $this->frequency,
             'enabled' => $enabled,
-            'backup_mode' => $this->backupMode,
+            'backup_mode' => $this->fullBackupFrequency === 'every_run' ? ScheduledVolumeBackup::MODE_FULL : ScheduledVolumeBackup::MODE_INCREMENTAL,
+            'full_backup_frequency' => $this->fullBackupFrequency === 'every_run' ? 'once' : $this->fullBackupFrequency,
             'save_s3' => $this->saveToS3,
             'disable_local_backup' => $this->disableLocalBackup,
             'stop_during_backup' => ! $this->keepContainersRunning,
@@ -599,7 +607,7 @@ class VolumeBackups extends Component
 
         return $this->selectableS3Storages()
             ->whereKey($submittedIds->all())
-            ->get(['id', 'type', 'endpoint', 'skip_tls_verification'])
+            ->get(['id', 'type', 'endpoint', 'skip_tls_verification', 'is_usable'])
             ->sortBy(fn (S3Storage $storage) => $submittedIds->search($storage->id))
             ->values();
     }
@@ -614,7 +622,7 @@ class VolumeBackups extends Component
 
         return S3Storage::query()
             ->where('team_id', $this->resourceTeamId())
-            ->when($this->backupMode !== ScheduledVolumeBackup::MODE_INCREMENTAL,
+            ->when($this->fullBackupFrequency === 'every_run',
                 fn (Builder $query) => $query->where(fn (Builder $query) => $query->where('is_usable', true)->orWhereIn('id', $selectedIds)));
     }
 

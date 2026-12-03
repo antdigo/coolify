@@ -103,21 +103,16 @@ class Resources extends Component
             ->whereKey($backupId)
             ->firstOrFail();
 
-        if ($backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL
-            && ! $backup->selectedS3Storages()->contains(fn (S3Storage $storage) => $storage->id !== $this->storage->id && $storage->supportsIncrementalVolumeBackup())) {
-            $this->dispatch('error', 'Incremental backups require an S3 destination.');
-
-            return;
-        }
-
         $changedFields = $this->replaceStorage($backup, null);
 
         $this->auditVolumeBackupUpdated($backup, $changedFields);
         unset($this->selectedVolumeStorages[$backupId]);
 
-        $this->dispatch('success', 'Storage removed.', $backup->save_s3
-            ? 'This storage was removed from the schedule destinations.'
-            : 'S3 backup has been disabled for this schedule.');
+        $this->dispatch('success', 'Storage removed.', match (true) {
+            in_array('enabled', $changedFields, true) => 'The remote-only schedule was paused because its last destination was removed.',
+            $backup->save_s3 => 'This storage was removed from the schedule destinations.',
+            default => 'S3 backup has been disabled for this schedule.',
+        });
     }
 
     public function moveVolumeBackup(int $backupId): void
@@ -149,7 +144,7 @@ class Resources extends Component
         $this->authorize('update', $newStorage);
 
         if ($backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL && ! $newStorage->supportsIncrementalVolumeBackup()) {
-            $this->dispatch('error', 'Select a usable S3 destination for incremental backups.');
+            $this->dispatch('error', 'Select a compatible remote storage for incremental backups.');
 
             return;
         }
@@ -198,6 +193,14 @@ class Resources extends Component
             $changedFields[] = 's3_storage_id';
         }
         if ($storageIds->isEmpty() && $backup->save_s3) {
+            if ($backup instanceof ScheduledVolumeBackup && $backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL && $backup->disable_local_backup) {
+                $backup->disable_local_backup = false;
+                $changedFields[] = 'disable_local_backup';
+                if ($backup->enabled) {
+                    $backup->enabled = false;
+                    $changedFields[] = 'enabled';
+                }
+            }
             $backup->update(['save_s3' => false]);
             $changedFields[] = 'save_s3';
         }

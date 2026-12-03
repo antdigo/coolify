@@ -1,29 +1,48 @@
 # Incremental volume backups
 
-Open **Backups** on an application or service and select its volume or directory. Select **Incremental snapshots**, choose S3 destinations, then set the schedule. The first destination is the source repository. Each later destination receives the same encrypted snapshot ID after all its objects have been transferred. A secondary that fails can be retried from Executions while the original snapshot is retained. A snapshot with unreadable source files is shown as incomplete.
+Open **Backups** on the application or service and select its volume or directory. The schedule controls when Coolify runs. **Full backup frequency** controls how subsequent runs share data.
 
-New schedules keep containers running by default. Files captured during a live backup can reflect different points in time. Use Database Backups for live databases. Clear **Keep containers running** only when application downtime during capture is acceptable.
+| Full backup frequency | What a run saves |
+| --- | --- |
+| Every run | The usual complete tar archive, with the existing compression, destination, retention and download settings. |
+| Weekly | The first run of each ISO week starts an independent restic repository. Later runs in that week add changed data. |
+| Monthly | The first run of each calendar month starts an independent repository. |
+| Once | Runs share a single repository. Set the snapshot count and age limits to zero for unlimited history. |
 
-## Instance configuration
+Calendar boundaries use the server timezone. Every restic snapshot describes the full file tree visible to that capture and can be restored by ID. The **Size** column reports the packed data added by the capture. Snapshot retention uses count and age at each location. Byte limits apply to full archives, because several snapshots can share the same stored bytes.
 
-Set `RESTIC_BACKUP_PASSWORD` to a stable, random instance secret of at least 32 characters and save an independent copy. Use the same value after restoring or transferring the instance if it should continue writing to the original repository. A different value starts a new repository. Keep the prior value for restoring its snapshots. Each schedule uses a different password derived from the master secret and its UUID.
+Choose destinations as for other backups. Local-only schedules write to the server. With a local copy enabled, the server holds the primary repository and copies missing objects to the selected remote storages. With local copies disabled, the first remote receives the capture directly. Later destinations receive the same snapshot ID after the objects it needs. A failed delivery can be retried from **Executions** using the saved primary. The backup directory follows the same team and volume path as full archives. Each repository below it has a separate identity for the schedule, primary location, and encryption key.
 
-`RESTIC_BACKUP_IMAGE` can override the pinned default image. The image must provide a compatible restic executable on PATH. The SSH deployment server runs restic and the existing rclone image in temporary containers. The source mount is read-only. Scratch space is bounded tmpfs and restic disk caching is disabled.
+Removing the last destination of a remote-only incremental schedule pauses that schedule. Choose a destination before enabling it again.
 
-The destination needs access under `data/coolify/backups/volumes/restic/`. A root-listing failure in Test Connection does not prevent using a prefix-scoped S3 destination in incremental mode. Configure the correct bucket, region and addressing style and give the primary read, list, write and delete access within the prefix. A replica needs read, list and write access and also needs delete access if Coolify applies retention to it. Endpoints must have a base HTTP(S) URL. When using HTTPS, the tool images must trust the certificate.
+The helper mounts the source read-only. Keeping containers running allows files to change during a capture. Coolify flags a snapshot if restic reports unreadable files. Use a separate database backup for live database consistency.
 
-Coolify applies the schedule's S3 count and age limits to complete copies at each destination. It keeps at most one incomplete snapshot until the age limit. For a provider that expires individual objects, use `RESTIC_BACKUP_WEEKLY=true`. That mode writes independent ISO-week repositories, keeps the current and four completed weeks at the primary, and delegates replica expiry to the provider. The weekly policy overrides schedule age and count settings for weekly repositories. Set `RESTIC_BACKUP_REPLICA_LIFETIME_DAYS` to the provider's age limit so Coolify flags old replicas whose availability is unverified. Keep all objects for the lifetime of every point within a repository. If switching between weekly and continuous modes, apply retention to the older repository separately.
+## Recovery
 
-## Restore a snapshot
+Record the **repository path**, **snapshot ID**, **schedule UUID**, destination and instance secret outside the server. Coolify uses its existing `APP_KEY` by default. The schedule UUID is the path segment immediately following `restic/`. An optional `RESTIC_BACKUP_PASSWORD` of at least 32 characters overrides that key. Save the original secret before rotating it. A new secret starts a separate repository.
 
-Take the repository prefix and snapshot ID from the execution. Use read-only credentials for whichever destination you choose. Derive the restic password from the saved master secret and the schedule UUID (the segment immediately after `restic/` in the path). For example:
+An administrator can derive the schedule password on a trusted host and give the restore operator just that password. Load the original secret into the environment and set `SCHEDULE_UUID`. Use the literal saved `APP_KEY`, including its `base64:` prefix when present. Derive the schedule password without passing the master secret as a command argument.
 
 ```sh
-export RESTIC_PASSWORD="$(php -r 'echo hash_hmac("sha256", $argv[1], getenv("RESTIC_BACKUP_PASSWORD"));' "$SCHEDULE_UUID")"
-export RESTIC_REPOSITORY="s3:https://$S3_ENDPOINT/$S3_BUCKET/$REPOSITORY_PREFIX"
+RESTIC_PASSWORD="$(php -r '
+    $override = getenv("RESTIC_BACKUP_PASSWORD");
+    $key = $override ?: getenv("APP_KEY");
+    $uuid = getenv("SCHEDULE_UUID");
+    if (!$uuid || !$key || strlen($key) < 32) { exit(1); }
+    echo hash_hmac("sha256", $override ? $uuid : "coolify:volume-backup:".$uuid, $key);
+')" || exit 1
+export RESTIC_PASSWORD
+```
+
+Set `RESTIC_REPOSITORY` to the stored location. For local storage on the backup server, use `"/$REPOSITORY_PATH"`. For an S3 endpoint without a base path, use `"s3:$S3_ENDPOINT/$S3_BUCKET/$REPOSITORY_PATH"` with the full endpoint URL and the storage's region and credentials. For an rclone remote, use `"rclone:$REMOTE:$REMOTE_PATH"` with the same base directory and endpoint settings used when writing the backup. For SFTP use the saved host key.
+
+```sh
+restic --no-lock snapshots
 restic --no-lock restore "$SNAPSHOT_ID" --target "$EMPTY_RESTORE_DIRECTORY" --verify
 restic --no-lock dump "$SNAPSHOT_ID" /volume/path/to/file > "$RESTORED_FILE"
 unset RESTIC_PASSWORD
 ```
 
-The restore target must be separate from a running application's mount. Deleting a schedule leaves its snapshot repositories in S3. Keep the repository path, snapshot ID and instance secret outside Coolify if those snapshots should remain recoverable.
+Restore into an empty directory outside the running application's mount. The captured files are under `volume/` inside the restore directory. An external object-age policy can delete shared packs or repository metadata while newer snapshots still reference them. Keep every object for as long as its repository must remain recoverable. Independent weekly or monthly repositories bound the affected period.
+
+Administrators can override the pinned helper images through `RESTIC_BACKUP_IMAGE` and `RCLONE_IMAGE`.

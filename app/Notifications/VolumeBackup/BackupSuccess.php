@@ -27,8 +27,11 @@ class BackupSuccess extends CustomEmailNotification implements ThrottledNotifica
 
     public ?string $url = null;
 
-    public function __construct(public ScheduledVolumeBackup $backup, public ?string $warning = null, public bool $uploadFailed = false)
+    public ?string $snapshotId = null;
+
+    public function __construct(public ScheduledVolumeBackup $backup, public ?string $warning = null, public bool $uploadFailed = false, ?string $snapshotId = null)
     {
+        $this->snapshotId = $snapshotId;
         $this->onQueue('high');
         $resource = $backup->targetResource();
         $this->resourceName = $resource?->name ?? 'Unknown resource';
@@ -77,6 +80,10 @@ class BackupSuccess extends CustomEmailNotification implements ThrottledNotifica
     public function summary(): string
     {
         if ($this->uploadFailed) {
+            if ($this->snapshotId !== null) {
+                return "Snapshot {$this->snapshotId} of {$this->target} ({$this->resourceName}) was saved. Retry the failed delivery from Backups. {$this->warning}";
+            }
+
             return "Storage backup of {$this->target} ({$this->resourceName}) was created on the server, but the upload to the backup storage failed. The local archive is kept. {$this->warning}";
         }
 

@@ -2,6 +2,7 @@
 
 namespace App\Services\ServerTransfer;
 
+use App\Models\ScheduledVolumeBackup;
 use App\Support\ValidationPatterns;
 use Closure;
 use Illuminate\Support\Facades\Validator;
@@ -200,6 +201,10 @@ class ServerTransferBundle
             self::checkCron($errors, "volume_backups.{$i}.frequency", $backup['frequency'] ?? null);
             if (array_key_exists('backup_mode', $backup) && ! in_array($backup['backup_mode'], ['full', 'incremental'], true)) {
                 $errors[] = "volume_backups.{$i}.backup_mode must be full or incremental.";
+            }
+            if (array_key_exists('full_backup_frequency', $backup)
+                && ! in_array($backup['full_backup_frequency'], ScheduledVolumeBackup::FULL_BACKUP_FREQUENCIES, true)) {
+                $errors[] = "volume_backups.{$i}.full_backup_frequency must be once, weekly or monthly.";
             }
         }
 

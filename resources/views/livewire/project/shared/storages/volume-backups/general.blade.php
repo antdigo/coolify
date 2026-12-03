@@ -36,17 +36,19 @@
         </x-callout>
 
         <div class="mt-4 max-w-md">
-            <x-forms.listbox id="backupMode" label="Backup mode" live onChange="instantSave"
+            <x-forms.listbox id="fullBackupFrequency" label="Full backup frequency" live onChange="instantSave"
                 canGate="manageBackups" :canResource="$resource"
-                helper="Full backups create an archive each time. Incremental backups store snapshots in S3 and reuse data already in the repository."
+                helper="Every run creates a full archive. For weekly, monthly or one-time full backups, runs between full backups save only changed data."
                 :options="[
-                    ['value' => 'full', 'label' => 'Full archive'],
-                    ['value' => 'incremental', 'label' => 'Incremental snapshot'],
+                    ['value' => 'every_run', 'label' => 'Every run'],
+                    ['value' => 'weekly', 'label' => 'Weekly'],
+                    ['value' => 'monthly', 'label' => 'Monthly'],
+                    ['value' => 'once', 'label' => 'Once'],
                 ]" />
         </div>
 
         <div class="mt-4 grid gap-4 lg:grid-cols-2">
-            <x-forms.input id="frequency" label="Frequency" required
+            <x-forms.input id="frequency" label="Backup frequency" required
                 helper="Use every_minute, hourly, daily, weekly, monthly, yearly, or a cron expression." />
             <x-forms.input id="timezone" label="Timezone" disabled
                 helper="Uses the backup server timezone, or the instance timezone when none is configured." required />

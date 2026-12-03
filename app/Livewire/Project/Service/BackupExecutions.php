@@ -242,19 +242,21 @@ class BackupExecutions extends Component
                 'status' => $execution->status,
                 'status_label' => match (true) {
                     $incremental && $execution->source_incomplete => 'Partial source',
-                    $incremental && $execution->status === 'success' && $execution->s3_uploaded === false => 'S3 warning',
+                    $incremental && $execution->status === 'success' && $execution->s3_uploaded === false => 'Delivery warning',
                     default => str($execution->status)->headline()->toString(),
                 },
                 'incremental' => $incremental,
                 'can_retry_delivery' => $incremental && $execution->canRetryDelivery(),
                 'snapshot_id' => $incremental ? $execution->snapshot_id : null,
                 'repository_path' => $incremental ? $execution->repository_path : null,
+                'local_snapshot' => $incremental && $execution->local_repository,
+                'local_status' => $execution->local_storage_deleted ? 'Unavailable' : ($execution->source_incomplete ? 'Partial' : 'Available'),
                 'destinations' => $incremental ? $execution->s3Replicas->map(fn ($replica): array => [
                     'id' => $replica->id,
                     'name' => $replica->s3?->team_id === $serviceTeamId ? $replica->s3->name : 'Unavailable',
                     'status' => match (true) {
                         $replica->s3_storage_deleted => 'Deleted',
-                        $replica->s3_uploaded === true => $execution->replicaPastLifecycle($replica) ? 'Availability unverified' : 'Available',
+                        $replica->s3_uploaded === true => 'Delivered',
                         $execution->source_incomplete && $replica->s3_storage_id === $execution->s3_storage_id => 'Partial',
                         $replica->s3_uploaded === false => 'Failed',
                         $execution->status === 'running' => 'Pending',

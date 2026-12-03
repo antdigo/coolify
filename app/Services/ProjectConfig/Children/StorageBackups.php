@@ -27,6 +27,7 @@ class StorageBackups implements ChildRecords
         'frequency' => ['frequency', null, 'string'],
         'enabled' => ['enabled', true, 'boolean'],
         'backup_mode' => ['backup_mode', ScheduledVolumeBackup::MODE_FULL, 'string'],
+        'full_backup_frequency' => ['full_backup_frequency', 'once', 'string'],
         'save_s3' => ['save_s3', false, 'boolean'],
         'disable_local_backup' => ['disable_local_backup', false, 'boolean'],
         'stop_during_backup' => ['stop_during_backup', false, 'boolean'],
@@ -177,8 +178,15 @@ class StorageBackups implements ChildRecords
         $properties['backup_mode'] += [
             'enum' => self::MODES,
             'default' => ScheduledVolumeBackup::MODE_FULL,
-            'description' => 'Incremental backups require save_s3 and destinations that use the S3 protocol.',
+            'description' => 'Full archives on every run or incremental snapshots.',
         ];
+        $properties['full_backup_frequency'] += [
+            'enum' => ScheduledVolumeBackup::FULL_BACKUP_FREQUENCIES,
+            'default' => 'once',
+            'description' => 'When incremental backups start a new full backup. Applies only to incremental mode.',
+        ];
+        $properties['retention_local_max_storage']['description'] = 'Maximum local archive storage in GB. Applies to full archives only.';
+        $properties['retention_s3_max_storage']['description'] = 'Maximum remote archive storage in GB. Applies to full archives only.';
         ksort($properties);
 
         return [
@@ -210,8 +218,9 @@ class StorageBackups implements ChildRecords
             }
             $incremental = $mode === ScheduledVolumeBackup::MODE_INCREMENTAL;
             $saveS3 = (bool) ($entry['save_s3'] ?? false);
-            if ($incremental && ! $saveS3) {
-                $errors[] = new ConfigError("{$path}.save_s3", 'Incremental backups require S3 storage.');
+            if (array_key_exists('full_backup_frequency', $entry)
+                && ! in_array($entry['full_backup_frequency'], ScheduledVolumeBackup::FULL_BACKUP_FREQUENCIES, true)) {
+                $errors[] = new ConfigError("{$path}.full_backup_frequency", 'Use once, weekly or monthly.');
             }
             if (($entry['disable_local_backup'] ?? false) && ! $saveS3) {
                 $errors[] = new ConfigError("{$path}.disable_local_backup", 'Local backups can only be disabled when S3 backups are enabled.');
@@ -227,7 +236,7 @@ class StorageBackups implements ChildRecords
                     if (! $incremental && ! $storage?->is_usable) {
                         $message = "The S3 storage \"{$name}\" is not usable. Test its connection in Coolify.";
                     } elseif ($incremental && ! $storage?->supportsIncrementalVolumeBackup()) {
-                        $message = "The storage \"{$name}\" must use the S3 protocol for incremental backups.";
+                        $message = "The storage \"{$name}\" cannot be used for incremental backups.";
                     }
                 }
                 if ($message !== null) {

@@ -184,7 +184,12 @@ class S3Storage extends BaseModel
                     ->each(function (ScheduledDatabaseBackup|ScheduledVolumeBackup $backup): void {
                         $backup->syncS3Storages($backup->s3Storages()->whereKeyNot($this->id)->pluck('s3_storages.id')->all());
                         if ($backup->s3_storage_id === null && $backup->save_s3) {
-                            $backup->update(['save_s3' => false]);
+                            $changes = ['save_s3' => false];
+                            if ($backup instanceof ScheduledVolumeBackup && $backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL && $backup->disable_local_backup) {
+                                // Losing a remote destination must not redirect an enabled, remote-only capture to disk.
+                                $changes += ['enabled' => false, 'disable_local_backup' => false];
+                            }
+                            $backup->update($changes);
                         }
                     });
             }
@@ -245,6 +250,11 @@ class S3Storage extends BaseModel
 
     public function supportsIncrementalVolumeBackup(): bool
     {
+        if ($this->is_usable) {
+            return true;
+        }
+
+        // S3 credentials scoped to a backup prefix can work even when the bucket-root test fails.
         $endpoint = parse_url(rtrim((string) $this->endpoint, '/'));
 
         return $this->isS3() && ! $this->skip_tls_verification && is_array($endpoint)
@@ -388,6 +398,16 @@ class S3Storage extends BaseModel
      */
     public function rcloneConfig(): string
     {
+        $lines = ['['.self::RCLONE_REMOTE.']'];
+        foreach ($this->rcloneConfigOptions() as $name => $value) {
+            $lines[] = "{$name} = {$value}";
+        }
+
+        return implode("\n", $lines)."\n";
+    }
+
+    public function rcloneConfigOptions(): array
+    {
         $host = trim((string) parse_url((string) $this->endpoint, PHP_URL_HOST), '[]');
         $options = match ($this->storageType()) {
             // host_keys makes rclone refuse another host key, and offer only the algorithm of the saved key.
@@ -405,15 +425,13 @@ class S3Storage extends BaseModel
             $options['pass'] = self::rcloneObscure((string) $this->secret);
         }
 
-        $lines = ['['.self::RCLONE_REMOTE.']'];
         foreach ($options as $name => $value) {
-            if (preg_match('/[\x00-\x1f\x7f]/', (string) $value)) {
+            if (self::hasControlCharacters((string) $value)) {
                 throw new \RuntimeException("The storage {$name} must not contain control characters.");
             }
-            $lines[] = "{$name} = {$value}";
         }
 
-        return implode("\n", $lines)."\n";
+        return $options;
     }
 
     /**
