@@ -49,6 +49,8 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
 
     private const STREAM_COMMIT_GRACE_SECONDS = 600;
 
+    private const SKIPPED_CONTAINERS_WARNING = 'Container recovery was skipped because the server or resource no longer exists.';
+
     private const UNREACHABLE_PATTERNS = [
         'ssh connection failed',
         'connection refused',
@@ -244,7 +246,9 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
 
             $enteredNeedsAttention = $needsAttention && ! $current->recovery_needs_attention;
             $current->update([
-                'recovery_last_attempt_at' => now(),
+                // Streamed archive reconciliation uses this time for the first check after an unacknowledged upload.
+                'recovery_last_attempt_at' => $current->archive_streamed && $current->s3_cleanup_pending
+                    ? $current->recovery_last_attempt_at : now(),
                 'recovery_error' => $category,
                 'recovery_needs_attention' => $needsAttention,
             ]);
@@ -323,7 +327,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             self::skipRecovery(
                 $execution,
                 ['stop_container_ids' => null, 'stop_recovery_pending' => false],
-                'Container recovery was skipped because the server or resource no longer exists.',
+                self::SKIPPED_CONTAINERS_WARNING,
             );
 
             return;
@@ -458,16 +462,15 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         if ($execution->archive_period !== null && self::archiveSourceIncomplete($execution, $server)) {
             $execution->update(['source_incomplete' => true]);
         }
-        $previouslyCaptured = $execution->status === 'success';
-        $size = $results['size'] ?? ($previouslyCaptured ? $execution->size : 0);
+        $size = $results['size'] ?? $execution->size;
         $deferred = false;
         $commitAge = null;
         if (isset($results['captured_at'], $results['checked_at'])) {
             $commitAge = $results['checked_at'] - $results['captured_at'];
-        } elseif ($previouslyCaptured && $replicas->isNotEmpty()) {
+        } elseif ($size > 0 && $replicas->isNotEmpty()) {
             // Without a helper receipt, allow time after the first check, including for a long copy.
-            if ($execution->recovery_last_attempt_at === null || $execution->recovery_error !== null) {
-                $execution->update(['recovery_last_attempt_at' => now(), 'recovery_error' => null]);
+            if ($execution->recovery_last_attempt_at === null) {
+                $execution->update(['recovery_last_attempt_at' => now()]);
             }
             $commitAge = now()->timestamp - $execution->recovery_last_attempt_at->timestamp;
         }
@@ -516,8 +519,15 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             return;
         }
 
-        if ($previouslyCaptured && $execution->s3_uploaded === true && ! $execution->source_incomplete && ! $execution->stop_recovery_pending) {
-            $execution->message = null;
+        if ($execution->status === 'success' && ! $execution->source_incomplete && ! $execution->stop_recovery_pending) {
+            $warnings = [];
+            if ($execution->s3_uploaded !== true) {
+                $warnings[] = 'Some destinations still have no copy of this archive.';
+            }
+            if (str_contains($execution->message ?? '', self::SKIPPED_CONTAINERS_WARNING)) {
+                $warnings[] = self::SKIPPED_CONTAINERS_WARNING;
+            }
+            $execution->message = $warnings === [] ? null : implode(' ', $warnings);
         }
         $execution->update(['s3_cleanup_pending' => false]);
         self::clearStreamState($execution, $server);

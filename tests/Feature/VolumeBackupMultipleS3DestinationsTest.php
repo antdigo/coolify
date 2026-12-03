@@ -21,6 +21,7 @@ use App\Models\Server;
 use App\Models\StandaloneDocker;
 use App\Models\Team;
 use App\Models\User;
+use App\Models\VolumeBackupS3Replica;
 use App\Notifications\Channels\DiscordChannel;
 use App\Notifications\Dto\DiscordMessage;
 use App\Notifications\VolumeBackup\BackupFailed;
@@ -280,7 +281,7 @@ it('retries a skipped differential once its full copy is reconciled', function (
     });
     fakeRemoteProcesses([
         '*relay_archive*' => "size=128\n{$source->id}=128",
-        '*cat */result*' => "size=128\ndone=1",
+        '*cat */result*' => "size=128\ndone=1\ncaptured_at=100\nchecked_at=705",
         '*' => '',
     ]);
     (new VolumeBackupJob($backup))->handle();
@@ -291,7 +292,7 @@ it('retries a skipped differential once its full copy is reconciled', function (
     fakeRemoteProcesses([
         '*echo remote*' => 'remote',
         '*relay_archive*' => "size=64\n{$source->id}=64",
-        '*cat */result*' => "size=64\ndone=1",
+        '*cat */result*' => "size=64\ndone=1\ncaptured_at=100\nchecked_at=705",
         '*' => '',
     ]);
     (new VolumeBackupJob($backup))->handle();
@@ -388,7 +389,7 @@ it('uses a readable copy when listing succeeds at an unreadable source', functio
     expect($missing->fresh()->s3_uploaded)->toBeTrue();
 });
 
-it('retains a pending archive delivery until the late object can be confirmed', function (string $receiptState) {
+it('retains a pending archive delivery until the late object can be confirmed', function (string $receiptState, bool $additionalDestination) {
     [$backup, $source, $target] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     $source->update(['endpoint' => 'https://8.8.8.8']);
     $target->update(['endpoint' => 'https://8.8.8.8']);
@@ -402,6 +403,16 @@ it('retains a pending archive delivery until the late object can be confirmed', 
     $missing = $entry->s3Replicas()->create([
         's3_storage_id' => $target->id, 'object_path' => '/'.$to, 's3_uploaded' => false, 's3_storage_deleted' => true,
     ]);
+    if ($additionalDestination) {
+        $other = $target->replicate();
+        $other->forceFill(['uuid' => new_public_id(), 'name' => 'third storage', 'bucket' => 'third-bucket'])->save();
+        $backup->syncS3Storages([$source->id, $target->id, $other->id]);
+        $entry->s3Replicas()->create([
+            's3_storage_id' => $other->id, 'object_path' => '/third.tar.gz',
+            's3_uploaded' => false, 's3_storage_deleted' => true,
+        ]);
+    }
+
     $disk = fakeMultiDestinationS3Disks();
     $client = fakeMultiDestinationS3Client();
     $disk->shouldReceive('getClient')->andReturn($client);
@@ -441,11 +452,16 @@ it('retains a pending archive delivery until the late object can be confirmed', 
 
     expect($entry->refresh()->hasPendingRecovery())->toBeFalse()
         ->and($missing->refresh()->s3_uploaded)->toBeTrue()
-        ->and($entry->message)->toBeNull();
+        ->and($entry->message)->toBe($additionalDestination ? 'Some destinations still have no copy of this archive.' : null);
     (new DeleteScheduledVolumeBackup)->handle($backup->fresh(), deleteLocalArchives: true, deleteS3Archives: true);
     expect($backup->fresh())->toBeNull();
     $disk->shouldHaveReceived('delete')->withArgs(fn ($paths) => in_array('/'.$to, $paths))->once();
-})->with(['recorded receipt' => ['recorded'], 'missing receipt' => ['missing'], 'uploader exited without confirming' => ['exited']]);
+})->with([
+    'recorded receipt' => ['recorded', false],
+    'missing receipt' => ['missing', false],
+    'uploader exited without confirming' => ['exited', false],
+    'another destination still needs delivery' => ['recorded', true],
+]);
 
 it('preserves the uncertain target after the fallback source cannot set its destination alias', function () {
     [$backup, $source, $target] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
@@ -535,6 +551,118 @@ it('keeps the only streamed archive if the worker stops after recording its size
 
     $entry = $backup->executions()->sole();
     expect($interrupted)->toBeTrue()->and($entry->status)->toBe('success')->and($entry->s3_uploaded)->toBeTrue();
+});
+
+it('uses the database capture size if a host receipt disappears before the second database receipt', function () {
+    [$backup, $a, $b] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    foreach ([$a, $b] as $storage) {
+        $storage->update(['endpoint' => 'https://8.8.8.8']);
+    }
+    $disk = fakeMultiDestinationS3Disks();
+    $client = fakeMultiDestinationS3Client();
+    $disk->shouldReceive('getClient')->andReturn($client);
+    $client->shouldReceive('listObjectsV2')->andReturnUsing(function ($request) {
+        $key = $request['Prefix'] ?? '';
+
+        return new Result(str_ends_with($key, '.tar.gz') ? ['Contents' => [['Key' => $key, 'Size' => 128]]] : []);
+    });
+    fakeRemoteProcesses([
+        '*relay_archive*' => "size=128\n{$a->id}=128\n{$b->id}=128",
+        '*cat */result*' => 'checked_at='.time(),
+        '*' => '',
+    ]);
+    $interrupted = false;
+    Event::listen('eloquent.updated: '.VolumeBackupS3Replica::class, function ($receipt) use (&$interrupted) {
+        if (! $interrupted && $receipt->s3_uploaded) {
+            $interrupted = true;
+            throw new RuntimeException('worker stopped after first receipt');
+        }
+    });
+    (new VolumeBackupJob($backup))->handle();
+    $entry = $backup->executions()->sole();
+    expect($interrupted)->toBeTrue()->and($entry->size)->toBe(128);
+    $target = $entry->s3Replicas()->where('s3_storage_id', $b->id)->sole();
+    $key = $target->object_path;
+    if ($entry->hasPendingRecovery()) {
+        VolumeBackupRecoveryJob::recoverWithBounds($entry);
+    }
+    (new DeleteScheduledVolumeBackup)->handle($backup->fresh(), deleteLocalArchives: true, deleteS3Archives: true);
+    expect($backup->fresh())->toBeNull();
+    $disk->shouldHaveReceived('delete')->withArgs(fn ($paths) => in_array($key, $paths))->once();
+});
+
+it('keeps an independently recorded skipped container recovery when delivery later succeeds', function () {
+    [$backup, $a, $b] = createMultiDestinationVolumeBackup(['disable_local_backup' => true, 'stop_during_backup' => true]);
+    $entry = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/archive.tar.gz', 'archive_streamed' => true, 'size' => 128,
+        'local_storage_deleted' => true, 'stop_recovery_pending' => true, 's3_cleanup_pending' => true,
+        'message' => 'Storage upload failed: awaiting confirmation.',
+    ]);
+    $entry->s3Replicas()->create(['s3_storage_id' => $a->id, 'object_path' => '/a.tar.gz', 's3_uploaded' => true]);
+    $dest = $entry->s3Replicas()->create(['s3_storage_id' => $b->id, 'object_path' => '/b.tar.gz']);
+    $application = $backup->targetResource();
+    $originalDestination = $application->destination_id;
+    DB::table($application->getTable())->where('id', $application->id)->update(['destination_id' => $originalDestination + 1000000]);
+    expect(fn () => VolumeBackupRecoveryJob::recover($entry))->toThrow(RuntimeException::class, 'server holding the archive');
+    expect($entry->fresh()->message)->toContain('Container recovery was skipped')
+        ->and($entry->fresh()->stop_recovery_pending)->toBeFalse();
+    DB::table($application->getTable())->where('id', $application->id)->update(['destination_id' => $originalDestination]);
+    fakeRemoteProcesses(['*cat */result*' => "size=128\n{$b->id}=128", '*' => '']);
+    VolumeBackupRecoveryJob::recoverWithBounds($entry->fresh());
+    expect($dest->fresh()->s3_uploaded)->toBeTrue()
+        ->and((string) $entry->fresh()->message)->toContain('Container recovery was skipped');
+});
+
+it('closes the missing-receipt grace after ten minutes and keeps a changing-source warning', function () {
+    $this->freezeTime();
+    [$backup, $a, $b] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $b->update(['endpoint' => 'https://8.8.8.8']);
+    $entry = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/archive.tar.gz', 'archive_streamed' => true, 'size' => 128,
+        'local_storage_deleted' => true, 'source_incomplete' => true, 's3_cleanup_pending' => true,
+        'message' => 'The source changed while tar was reading the volume.',
+    ]);
+    $entry->s3Replicas()->create(['s3_storage_id' => $a->id, 'object_path' => '/a.tar.gz', 's3_uploaded' => true]);
+    $dest = $entry->s3Replicas()->create(['s3_storage_id' => $b->id, 'object_path' => '/b.tar.gz']);
+    fakeMultiDestinationS3Disks();
+    fakeRemoteProcesses(['*cat */result*' => 'checked_at=1400', '*' => '']);
+    VolumeBackupRecoveryJob::recoverWithBounds($entry);
+    expect($entry->fresh()->s3_cleanup_pending)->toBeTrue();
+    $this->travel(599)->seconds();
+    VolumeBackupRecoveryJob::recoverWithBounds($entry);
+    expect($entry->fresh()->s3_cleanup_pending)->toBeTrue();
+    $this->travel(1)->seconds();
+    VolumeBackupRecoveryJob::recoverWithBounds($entry);
+    expect($entry->fresh()->s3_cleanup_pending)->toBeFalse()
+        ->and($dest->fresh()->s3_storage_deleted)->toBeTrue()
+        ->and($entry->fresh()->message)->toContain('The source changed');
+});
+
+it('releases a missing object after grace even if an intervening SSH check failed', function () {
+    $this->freezeTime();
+    [$backup, $a, $b] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $b->update(['endpoint' => 'https://8.8.8.8']);
+    $entry = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/archive.tar.gz', 'archive_streamed' => true, 'size' => 128,
+        'local_storage_deleted' => true, 'source_incomplete' => true, 's3_cleanup_pending' => true,
+        'message' => 'The source changed while tar was reading the volume.',
+    ]);
+    $entry->s3Replicas()->create(['s3_storage_id' => $a->id, 'object_path' => '/a.tar.gz', 's3_uploaded' => true]);
+    $dest = $entry->s3Replicas()->create(['s3_storage_id' => $b->id, 'object_path' => '/b.tar.gz']);
+    fakeMultiDestinationS3Disks();
+    fakeRemoteProcesses(['*cat */result*' => 'checked_at=1400', '*' => '']);
+    VolumeBackupRecoveryJob::recoverWithBounds($entry);
+    expect($entry->fresh()->s3_cleanup_pending)->toBeTrue();
+    $this->travel(5)->minutes();
+    fakeRemoteProcesses(['*cat */result*' => Process::result(errorOutput: 'SSH connection failed', exitCode: 255), '*' => '']);
+    VolumeBackupRecoveryJob::recoverWithBounds($entry);
+    expect($entry->fresh()->recovery_error)->toBe(VolumeBackupRecoveryJob::CATEGORY_SERVER_UNREACHABLE);
+    $this->travel(6)->minutes();
+    fakeRemoteProcesses(['*cat */result*' => 'checked_at=2060', '*' => '']);
+    VolumeBackupRecoveryJob::recoverWithBounds($entry);
+    expect($entry->fresh()->s3_cleanup_pending)->toBeFalse()
+        ->and($dest->fresh()->s3_storage_deleted)->toBeTrue()
+        ->and($entry->fresh()->message)->toContain('The source changed');
 });
 
 it('sends a checksum even when a streaming key cannot read the bucket lock configuration', function () {
@@ -925,7 +1053,7 @@ it('keeps the staged archive when all confirmed remote copies have expired', fun
 
 it('settles the scheduled occurrence when a streamed archive is checked after the worker stops', function (bool $committed, bool $claimExpired, bool $partial) {
     [$backup, $storage, $other] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
-    $backup->team->discordNotificationSettings()->update(['discord_enabled' => true, 'backup_failure_discord_notifications' => true]);
+    $backup->team->discordNotificationSettings()->update(['discord_enabled' => true, 'backup_failure_discord_notifications' => true, 'backup_success_discord_notifications' => true]);
     $occurrence = ScheduledJobDelivery::create([
         'schedule_key' => "scheduled-volume-backup:{$backup->id}", 'scheduled_for' => now(),
         'job_type' => 'volume-backup', 'resource_id' => $backup->id, 'status' => 'enqueued',
@@ -967,7 +1095,8 @@ it('settles the scheduled occurrence when a streamed archive is checked after th
 
     if ($committed) {
         $this->assertModelMissing($occurrence);
-        expect($execution->refresh()->status)->toBe('success')->and($replica->refresh()->s3_uploaded)->toBeTrue();
+        expect($execution->refresh()->status)->toBe('success')->and($replica->refresh()->s3_uploaded)->toBeTrue()
+            ->and($execution->message)->toBe($partial ? 'Some destinations still have no copy of this archive.' : null);
         Notification::assertSentTo($backup->team, BackupSuccess::class, fn ($note) => $note->toWebhook()['upload_failed'] === $partial);
     } else {
         expect($occurrence->refresh()->status)->toBe('failed')
