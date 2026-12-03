@@ -636,6 +636,34 @@ it('applies S3 retention to each destination separately', function () {
         ->and($latest->s3Replicas()->where('s3_storage_id', $first->id)->sole()->s3_storage_deleted)->toBeFalse();
 });
 
+it('deletes a shared legacy archive only when its last remote receipt expires', function () {
+    [$backup, $first, $second, $server] = createMultiDestinationVolumeBackup(['retention_amount_s3' => 1]);
+    $second->update(['bucket' => $first->bucket, 'endpoint' => rtrim($first->endpoint, '/').'/']);
+    $old = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/legacy.tar.gz', 'local_storage_deleted' => true,
+    ]);
+    $firstOld = $old->s3Replicas()->create(['s3_storage_id' => $first->id, 's3_uploaded' => true]);
+    $secondOld = $old->s3Replicas()->create(['s3_storage_id' => $second->id, 's3_uploaded' => true]);
+    $new = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/new.tar.gz', 'local_storage_deleted' => true,
+    ]);
+    $new->s3Replicas()->create(['s3_storage_id' => $first->id, 's3_uploaded' => true]);
+    $disk = fakeMultiDestinationS3Disks();
+    $prune = app(PruneVolumeBackups::class);
+
+    $prune->handle($backup, $server, 'volume-backup-test', time() + 30, includeSnapshots: false);
+
+    expect($firstOld->refresh()->s3_storage_deleted)->toBeTrue()
+        ->and($secondOld->refresh()->s3_storage_deleted)->toBeFalse();
+    $disk->shouldNotHaveReceived('delete');
+
+    $new->s3Replicas()->create(['s3_storage_id' => $second->id, 's3_uploaded' => true]);
+    $prune->handle($backup, $server, 'volume-backup-test', time() + 30, includeSnapshots: false);
+
+    expect($secondOld->refresh()->s3_storage_deleted)->toBeTrue();
+    $disk->shouldHaveReceived('delete')->once()->with([$old->filename]);
+});
+
 it('continues retention and execution cleanup when a replica storage is missing', function () {
     $this->freezeTime();
     [$backup, , $second, $server] = createMultiDestinationVolumeBackup([
@@ -702,6 +730,24 @@ it('cleans an interrupted upload from every destination whose copy did not finis
         ->and($uploaded->fresh()->s3_storage_deleted)->toBeFalse()
         ->and($interrupted->fresh()->s3_storage_deleted)->toBeTrue()
         ->and($withoutStorage->fresh()->s3_storage_deleted)->toBeTrue();
+});
+
+it('keeps an uploaded legacy object when an interrupted delivery shares its key', function () {
+    [$backup, $first, $second] = createMultiDestinationVolumeBackup();
+    $second->update(['bucket' => $first->bucket, 'endpoint' => $first->endpoint]);
+    $execution = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/legacy.tar.gz', 's3_cleanup_pending' => true,
+    ]);
+    $uploaded = $execution->s3Replicas()->create(['s3_storage_id' => $first->id, 's3_uploaded' => true]);
+    $interrupted = $execution->s3Replicas()->create(['s3_storage_id' => $second->id, 's3_uploaded' => false]);
+    $disk = fakeMultiDestinationS3Disks();
+
+    VolumeBackupRecoveryJob::cleanupS3Upload($execution);
+
+    $disk->shouldNotHaveReceived('delete');
+    expect($execution->refresh()->s3_cleanup_pending)->toBeFalse()
+        ->and($uploaded->refresh()->s3_storage_deleted)->toBeFalse()
+        ->and($interrupted->refresh()->s3_storage_deleted)->toBeTrue();
 });
 
 it('keeps the cleanup pending when one destination cannot delete the partial upload', function () {
