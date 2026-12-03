@@ -350,7 +350,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             }
 
             if ($incomplete) {
-                $warning = trim(($warning ?? '').' The source changed while tar was reading the volume.');
+                $warning = trim(($warning ?? '').' '.VolumeBackupRecoveryJob::SOURCE_CHANGED_WARNING);
             }
             $warning = $warning === null ? null : $this->redact($warning);
             $this->execution->update([

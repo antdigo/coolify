@@ -47,6 +47,8 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
 
     public const CATEGORY_UNKNOWN = 'unknown';
 
+    public const SOURCE_CHANGED_WARNING = 'The source changed while tar was reading the volume.';
+
     private const STREAM_COMMIT_GRACE_SECONDS = 600;
 
     private const SKIPPED_CONTAINERS_WARNING = 'Container recovery was skipped because the server or resource no longer exists.';
@@ -519,10 +521,13 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             return;
         }
 
-        if ($execution->status === 'success' && ! $execution->source_incomplete && ! $execution->stop_recovery_pending) {
+        if ($execution->status === 'success' && ! $execution->stop_recovery_pending) {
             $warnings = [];
             if ($execution->s3_uploaded !== true) {
                 $warnings[] = 'Some destinations still have no copy of this archive.';
+            }
+            if ($execution->source_incomplete) {
+                $warnings[] = self::SOURCE_CHANGED_WARNING;
             }
             if (str_contains($execution->message ?? '', self::SKIPPED_CONTAINERS_WARNING)) {
                 $warnings[] = self::SKIPPED_CONTAINERS_WARNING;

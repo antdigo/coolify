@@ -665,6 +665,40 @@ it('releases a missing object after grace even if an intervening SSH check faile
         ->and($entry->fresh()->message)->toContain('The source changed');
 });
 
+it('shows the source warning after all late copies arrive', function () {
+    [$backup, $source, $target] = createMultiDestinationVolumeBackup([
+        'backup_mode' => 'incremental', 'full_backup_frequency' => 'weekly', 'disable_local_backup' => true,
+    ]);
+    fakeMultiDestinationS3Disks();
+    fakeRemoteProcesses([
+        '*relay_archive*' => "size=128\n{$source->id}=128",
+        '*cat */result*' => "size=128\ncaptured_at=100\nchecked_at=105",
+        '*incomplete*' => 'incomplete',
+        '*' => '',
+    ]);
+    (new VolumeBackupJob($backup))->handle();
+    $entry = $backup->executions()->sole();
+    expect($entry->source_incomplete)->toBeTrue()
+        ->and($entry->s3_cleanup_pending)->toBeTrue()
+        ->and($entry->message)->toContain('Storage upload failed', 'The source changed');
+
+    fakeRemoteProcesses([
+        '*cat */result*' => "size=128\n{$target->id}=128\ncaptured_at=100\nchecked_at=110",
+        '*incomplete*' => 'incomplete',
+        '*' => '',
+    ]);
+    VolumeBackupRecoveryJob::recoverWithBounds($entry);
+    expect($entry->fresh()->s3_uploaded)->toBeTrue()
+        ->and($entry->fresh()->s3_cleanup_pending)->toBeFalse();
+    $user = User::factory()->create();
+    $user->teams()->attach($backup->team, ['role' => 'owner']);
+    $this->actingAs($user);
+    session(['currentTeam' => $backup->team]);
+    Livewire::test(VolumeBackups::class, [
+        'storage' => $backup->backupable, 'resource' => $backup->targetResource(), 'section' => 'executions',
+    ])->assertSee('Partial source')->assertSee('The source changed')->assertDontSee('Storage upload failed');
+});
+
 it('sends a checksum even when a streaming key cannot read the bucket lock configuration', function () {
     [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     $disk = fakeMultiDestinationS3Disks();
