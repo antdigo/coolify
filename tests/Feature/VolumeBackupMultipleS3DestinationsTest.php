@@ -250,6 +250,11 @@ it('cleans only the failed object when staged destinations share a bucket', func
     [$backup, $first, $second] = createMultiDestinationVolumeBackup();
     $second->update(['bucket' => $first->bucket, 'endpoint' => $first->endpoint]);
     $disk = fakeMultiDestinationS3Disks();
+    $client = fakeMultiDestinationS3Client();
+    $disk->shouldReceive('getClient')->andReturn($client);
+    $client->shouldReceive('listObjectsV2')->once()
+        ->withArgs(fn (array $query) => str_ends_with($query['Prefix'], '-'.$second->id.'.tar.gz'))
+        ->andReturnUsing(fn (array $query) => new Result(['Contents' => [['Key' => $query['Prefix'], 'Size' => 64]]]));
     $attempts = 0;
     $captureSizes = [];
     fakeRemoteProcesses([
@@ -359,9 +364,11 @@ it('keeps a completed local archive when the worker stops during replica deliver
     ]);
     app(ScheduledJobDeliveryService::class)->claim($occurrence->uuid, $occurrence->uuid);
     $job = new VolumeBackupJob($backup, $occurrence->uuid);
+    $base = $backup->executions()->create(['status' => 'success', 'archive_period' => 'weekly-test']);
     $execution = $backup->executions()->create([
         'uuid' => $job->archiveExecutionUuid, 'filename' => '/data/coolify/backups/kept.tar.gz',
         'archive_streamed' => false, 'local_storage_deleted' => false, 'status' => 'running', 'size' => 128,
+        'archive_period' => 'weekly-test', 'archive_base_id' => $base->id,
     ]);
     $execution->s3Replicas()->create(['s3_storage_id' => $storage->id, 's3_uploaded' => true]);
     fakeRemoteProcesses([]);
@@ -372,12 +379,10 @@ it('keeps a completed local archive when the worker stops during replica deliver
     $this->assertModelMissing($occurrence);
     expect($execution->refresh()->status)->toBe('success')->and($execution->local_storage_deleted)->toBeFalse();
     Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), 'kept.tar.gz'));
+    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), '.streams/'.$execution->uuid.'/archive.snar'));
     Notification::assertSentTo($backup->team, BackupSuccess::class);
 });
 
-it('rechecks a multipart commit that is still becoming visible after the worker stops', function () {
-    [$backup, $first] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
-    $execution = $backup->executions()->create([
 it('reconciles an interrupted staged upload before removing the complete archive', function (bool $committed) {
     [$backup, $storage] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     $storage->update(['endpoint' => 'https://8.8.8.8/storage/v1/s3']);
@@ -408,6 +413,9 @@ it('reconciles an interrupted staged upload before removing the complete archive
         ->and($replica->refresh()->s3_uploaded)->toBe($committed);
 })->with(['committed' => true, 'missing' => false]);
 
+it('rechecks a multipart commit that is still becoming visible after the worker stops', function () {
+    [$backup, $first] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $execution = $backup->executions()->create([
         'filename' => '/data/coolify/backups/recover.tar.gz',
         'local_storage_deleted' => true, 's3_cleanup_pending' => true, 'status' => 'failed',
     ]);
@@ -1055,6 +1063,31 @@ it('leaves the full archive in place when deleting its expired differential fail
         ->toThrow(RuntimeException::class, 'Read-only file system');
     Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), 'old-base.tar.gz'));
     expect($old->refresh()->local_storage_deleted)->toBeFalse();
+});
+
+it('clears leftover tar state when the last copies of an expired differential are removed', function () {
+    [$backup, , , $server] = createMultiDestinationVolumeBackup([
+        'save_s3' => false, 'retention_amount_locally' => 1, 'retention_days_locally' => 0,
+    ]);
+    $base = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/base.tar.gz', 'archive_period' => 'weekly-test',
+    ]);
+    $old = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/expired.tar.gz',
+        'archive_period' => 'weekly-test', 'archive_base_id' => $base->id,
+    ]);
+    $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/latest.tar.gz',
+        'archive_period' => 'weekly-test', 'archive_base_id' => $base->id,
+    ]);
+    fakeRemoteProcesses([]);
+
+    app(PruneVolumeBackups::class)->handle($backup, $server, 'volume-backup-test', time() + 30, includeSnapshots: false);
+
+    expect($old->refresh()->local_storage_deleted)->toBeTrue()
+        ->and($base->refresh()->local_storage_deleted)->toBeFalse();
+    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), '.streams/'.$old->uuid.'/archive.snar'));
+    Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), '.streams/'.$base->uuid.'/archive.snar'));
 });
 
 it('keeps the retiring full archive receipt while a replica may still commit', function () {

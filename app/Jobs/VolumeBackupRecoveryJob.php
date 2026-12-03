@@ -483,17 +483,23 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         return instant_remote_process(['sh -c '.escapeshellarg($script)], $server, timeout: 10, disableMultiplexing: true, maxAttempts: 1) === 'incomplete';
     }
 
-    public static function clearStreamState(ScheduledVolumeBackupExecution $execution, Server $server, bool $removeBase = false): void
+    /** @param  ScheduledVolumeBackupExecution|Collection<int, ScheduledVolumeBackupExecution>  $execution */
+    public static function clearStreamState(ScheduledVolumeBackupExecution|Collection $execution, Server $server, bool $removeBase = false): void
     {
-        $directory = self::streamStateDirectory($execution);
-        $files = [$directory.'/result', $directory.'/result.pending', $directory.'/incomplete'];
-        if ($removeBase || $execution->archive_base_id || $execution->source_incomplete || $execution->status === 'failed') {
-            $files[] = $directory.'/archive.snar';
+        $archives = $execution instanceof ScheduledVolumeBackupExecution ? [$execution] : $execution;
+        $commands = [];
+        foreach ($archives as $archive) {
+            $directory = self::streamStateDirectory($archive);
+            $files = [$directory.'/result', $directory.'/result.pending', $directory.'/incomplete'];
+            if ($removeBase || $archive->archive_base_id || $archive->source_incomplete || $archive->status === 'failed') {
+                $files[] = $directory.'/archive.snar';
+            }
+            $commands[] = 'rm -f '.implode(' ', array_map(escapeshellarg(...), $files));
+            $commands[] = 'rmdir '.escapeshellarg($directory).' 2>/dev/null || true';
         }
-        instant_remote_process([
-            'rm -f '.implode(' ', array_map(escapeshellarg(...), $files)),
-            'rmdir '.escapeshellarg($directory).' 2>/dev/null || true',
-        ], $server, throwError: false, timeout: 10, disableMultiplexing: true, maxAttempts: 1);
+        if ($commands !== []) {
+            instant_remote_process($commands, $server, throwError: false, timeout: 10, disableMultiplexing: true, maxAttempts: 1);
+        }
     }
 
     /**

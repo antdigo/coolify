@@ -700,6 +700,9 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 'filename' => $filename,
                 'local_storage_deleted' => $localStorageDeleted,
             ]);
+            if ($server && $execution->archive_base_id !== null && $execution->archive_streamed === false && ! $execution->hasPendingRecovery()) {
+                VolumeBackupRecoveryJob::clearStreamState($execution, $server);
+            }
         }
 
         // A streamed commit can become visible after this worker stops.
