@@ -241,6 +241,9 @@ class PruneVolumeBackups
     {
         $execution = $copy['execution'];
         $replica = $copy['replica'];
+        if ($execution->backup_mode === ScheduledVolumeBackup::MODE_FULL) {
+            return ! $replica && $execution->archive_streamed === false && $execution->size > 0 && $execution->s3_cleanup_pending;
+        }
         $primary = ! $replica || (! $execution->local_repository && $replica->s3_storage_id === $execution->s3_storage_id);
 
         return $primary && $execution->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL

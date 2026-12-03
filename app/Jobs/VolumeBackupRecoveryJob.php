@@ -153,13 +153,35 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
 
         if ($execution->s3_cleanup_pending) {
             try {
-                self::cleanupS3Upload($execution);
+                if ($execution->archive_streamed !== false || $execution->s3_uploaded !== true) {
+                    self::cleanupS3Upload($execution);
+                }
+                self::finishStagedDelivery($execution);
             } catch (Throwable $exception) {
                 $failure ??= ['category' => self::categorizeS3Failure($exception), 'exception' => $exception];
             }
         }
 
         return $failure;
+    }
+
+    private static function finishStagedDelivery(ScheduledVolumeBackupExecution $execution): void
+    {
+        if ($execution->archive_streamed !== false || $execution->s3_uploaded !== true || $execution->s3_storage_deleted) {
+            return;
+        }
+
+        $backup = $execution->scheduledVolumeBackup;
+        if ($backup?->disable_local_backup && ! $execution->local_storage_deleted && filled($execution->filename)) {
+            $execution->update(['s3_cleanup_pending' => true]);
+            $server = $backup->server() ?? throw new RuntimeException('The server holding the staged archive is unavailable.');
+            deleteBackupsLocally($execution->filename, $server, throwError: true);
+            $execution->local_storage_deleted = true;
+        }
+        if (! $execution->source_incomplete && ! $execution->stop_recovery_pending) {
+            $execution->message = null;
+        }
+        $execution->update(['s3_cleanup_pending' => false]);
     }
 
     public static function dispatchCacheKey(int $executionId): string
@@ -349,6 +371,14 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             return;
         }
 
+        if ($replicas->isEmpty()) {
+            $execution->refreshS3Summary();
+            if ($execution->s3_uploaded === true) {
+                $execution->update(['s3_cleanup_pending' => false]);
+
+                return;
+            }
+        }
         if ($replicas->isEmpty() || blank($execution->filename)) {
             self::skipRecovery(
                 $execution,
@@ -359,7 +389,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             return;
         }
 
-        $staged = $execution->archive_streamed === false && ! $execution->local_storage_deleted && $execution->size > 0;
+        $staged = $execution->archive_streamed === false && $execution->size > 0;
         $server = $execution->scheduledVolumeBackup?->server();
         if ($staged && $server && $replicas->whereNotNull('object_path')->isNotEmpty()) {
             $name = 'volume-upload-'.$execution->uuid;

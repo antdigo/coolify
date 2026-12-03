@@ -183,6 +183,7 @@ it('sends a checksum even when a streaming key cannot read the bucket lock confi
 
 it('keeps the usable copy when one direct recipient fails', function (bool $firstFailed) {
     [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $backup->team->discordNotificationSettings()->update(['discord_enabled' => true, 'backup_failure_discord_notifications' => true]);
     fakeMultiDestinationS3Disks();
     [$failed, $survived] = $firstFailed ? [$first, $second] : [$second, $first];
     fakeRemoteProcesses([
@@ -198,6 +199,8 @@ it('keeps the usable copy when one direct recipient fails', function (bool $firs
         ->and($execution->local_storage_deleted)->toBeTrue()
         ->and($execution->s3Replicas()->where('s3_storage_id', $failed->id)->sole()->s3_uploaded)->toBeFalse()
         ->and($execution->s3Replicas()->where('s3_storage_id', $survived->id)->sole()->s3_uploaded)->toBeTrue();
+    Notification::assertSentTo($backup->team, BackupSuccess::class, fn ($notification) => $notification->toWebhook()['upload_failed'] === true
+        && ! str_contains($notification->summary(), 'The local archive is kept.'));
 })->with([true, false]);
 
 it('keeps reconciliation pending when one streamed destination may still commit', function () {
@@ -412,6 +415,51 @@ it('reconciles an interrupted staged upload before removing the complete archive
         ->and($execution->local_storage_deleted)->toBe($committed)
         ->and($replica->refresh()->s3_uploaded)->toBe($committed);
 })->with(['committed' => true, 'missing' => false]);
+
+it('finishes deferred staged delivery even if the local archive has already been removed', function (bool $removeLocally) {
+    [$backup, $storage, , $server] = createMultiDestinationVolumeBackup(['disable_local_backup' => true, 'retention_amount_locally' => 1]);
+    $job = new VolumeBackupJob($backup);
+    $execution = $backup->executions()->create([
+        'uuid' => $job->archiveExecutionUuid, 'filename' => '/data/coolify/backups/staged.tar.gz',
+        'archive_streamed' => false, 'local_storage_deleted' => false, 'status' => 'running',
+        's3_cleanup_pending' => true, 'size' => 128,
+    ]);
+    $replica = $execution->s3Replicas()->create([
+        's3_storage_id' => $storage->id, 'object_path' => '/data/coolify/backups/staged-copy.tar.gz',
+    ]);
+    $key = ltrim($replica->object_path, '/');
+    $disk = fakeMultiDestinationS3Disks();
+    $client = fakeMultiDestinationS3Client();
+    $disk->shouldReceive('getClient')->andReturn($client);
+    $client->shouldReceive('listObjectsV2')->twice()
+        ->with(['Bucket' => $storage->bucket, 'Prefix' => $key, 'MaxKeys' => 1])
+        ->andReturnUsing(
+            fn () => throw new RuntimeException('Object storage is temporarily unavailable.'),
+            fn () => new Result(['Contents' => [['Key' => $key, 'Size' => 128]]]),
+        );
+    Bus::fake([VolumeBackupRecoveryJob::class]);
+    fakeRemoteProcesses([]);
+
+    $job->failed(new RuntimeException('Worker stopped during replica delivery.'));
+    $backup->executions()->create(['status' => 'success', 'filename' => '/data/coolify/backups/newer.tar.gz']);
+    app(PruneVolumeBackups::class)->handle($backup, $server, 'volume-backup-test', time() + 30, includeSnapshots: false);
+    expect($execution->refresh()->local_storage_deleted)->toBeFalse();
+    if ($removeLocally) {
+        $execution->update(['local_storage_deleted' => true]);
+    }
+
+    VolumeBackupRecoveryJob::recoverWithBounds($execution);
+
+    $disk->shouldNotHaveReceived('delete');
+    expect($execution->refresh()->s3_cleanup_pending)->toBeFalse()
+        ->and($execution->local_storage_deleted)->toBeTrue()
+        ->and($execution->message)->toBeNull()
+        ->and($replica->refresh()->s3_uploaded)->toBeTrue();
+    if (! $removeLocally) {
+        Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'rm -f')
+            && str_contains(remoteProcessScript($process), $execution->filename));
+    }
+})->with(['stage still present' => false, 'stage removed separately' => true]);
 
 it('rechecks a multipart commit that is still becoming visible after the worker stops', function () {
     [$backup, $first] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
