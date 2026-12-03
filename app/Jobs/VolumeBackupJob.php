@@ -272,6 +272,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             if ($size <= 0) {
                 throw new \RuntimeException('The storage backup archive is empty or was not created.');
             }
+            $this->execution->update(['size' => $size]);
 
             $warning = null;
             $uploadFailed = false;
@@ -329,7 +330,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             $this->execution->update([
                 'status' => 'success',
                 'message' => $warning,
-                'size' => $size,
+                'finished_at' => now(),
                 'filename' => $backupLocation,
                 's3_cleanup_pending' => $s3CleanupPending,
                 'local_storage_deleted' => $localStorageDeleted,
@@ -403,7 +404,9 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 app(ScheduledJobDeliveryService::class)->complete($this->occurrenceUuid, $this->job?->uuid() ?? $this->occurrenceUuid);
             }
 
-            $this->execution->update(['finished_at' => now()]);
+            if ($this->execution->finished_at === null) {
+                $this->execution->update(['finished_at' => now()]);
+            }
             BackupCreated::dispatch($team->id);
         }
 
@@ -623,12 +626,16 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
     {
         $claimToken = $this->job?->uuid() ?? $this->occurrenceUuid;
         $failureMessage = $exception?->getMessage() ?? 'Volume backup timed out or was terminated.';
-        $recoveredArchive = false;
+        $successfulArchive = false;
         $receiptUuid = $this->incrementalExecutionUuid ?? $this->archiveExecutionUuid;
 
         // Retention runs after the archive is committed and can outlast the worker.
-        if ($receiptUuid !== null && $this->backup->executions()->where('uuid', $receiptUuid)
-            ->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)->where('status', 'success')->exists()) {
+        $completed = $receiptUuid === null ? null : $this->backup->executions()->where('uuid', $receiptUuid)
+            ->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)->where('status', 'success')->first();
+        if ($completed) {
+            if ($completed->finished_at === null) {
+                $completed->update(['finished_at' => now()]);
+            }
             if ($this->occurrenceUuid) {
                 app(ScheduledJobDeliveryService::class)->complete($this->occurrenceUuid, $claimToken);
             }
@@ -661,8 +668,10 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             $server = $this->backup->server();
             $filename = $execution->filename;
             $localStorageDeleted = $execution->local_storage_deleted;
+            $completedLocalArchive = $execution->backup_mode === ScheduledVolumeBackup::MODE_FULL
+                && ! $this->backup->disable_local_backup && ! $localStorageDeleted && filled($filename) && $execution->size > 0;
 
-            if ($server && filled($filename) && ! $localStorageDeleted) {
+            if ($server && filled($filename) && ! $localStorageDeleted && ! $completedLocalArchive) {
                 try {
                     deleteBackupsLocally($filename, $server, throwError: true);
                     $localStorageDeleted = true;
@@ -675,8 +684,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             }
 
             $successfulArchive = $execution->backup_mode === ScheduledVolumeBackup::MODE_FULL
-                && ! $execution->stop_recovery_pending && $execution->hasLiveS3Copies();
-            $recoveredArchive = $successfulArchive && $execution->usesArchiveStreamReceipt();
+                && ! $execution->stop_recovery_pending && ($completedLocalArchive || $execution->hasLiveS3Copies());
             $execution->update([
                 'status' => ($execution->hasUsablePrimarySnapshot() || $successfulArchive) ? 'success' : 'failed',
                 'message' => $this->redact($failureMessage.$recoveryError),
@@ -688,7 +696,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
         if ($this->occurrenceUuid) {
             $delivery = app(ScheduledJobDeliveryService::class);
-            if ($recoveredArchive) {
+            if ($successfulArchive) {
                 $delivery->complete($this->occurrenceUuid, $claimToken);
             } else {
                 $delivery->fail($this->occurrenceUuid, $claimToken);
@@ -696,8 +704,8 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         }
 
         $warning = $this->redact($failureMessage);
-        $this->backup->team?->notify($recoveredArchive
-            ? new BackupSuccess($this->backup, $warning, true)
+        $this->backup->team?->notify($successfulArchive
+            ? new BackupSuccess($this->backup, $warning, $this->backup->save_s3)
             : new BackupFailed($this->backup, $warning));
     }
 

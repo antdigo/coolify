@@ -159,7 +159,7 @@ class PruneVolumeBackups
 
         if ($server && $removedArchiveBases->isNotEmpty()) {
             $retired = $backup->executions()->whereKey($removedArchiveBases->unique()->all())
-                ->where('local_storage_deleted', true)->withoutLiveS3Copies()->get();
+                ->where('s3_cleanup_pending', false)->where('local_storage_deleted', true)->withoutLiveS3Copies()->get();
             foreach ($retired as $base) {
                 VolumeBackupRecoveryJob::clearStreamState($base, $server, removeBase: true);
             }

@@ -250,9 +250,12 @@ it('cleans only the failed object when staged destinations share a bucket', func
     $second->update(['bucket' => $first->bucket, 'endpoint' => $first->endpoint]);
     $disk = fakeMultiDestinationS3Disks();
     $attempts = 0;
+    $captureSizes = [];
     fakeRemoteProcesses([
         '*du -b*' => '128',
-        '*mc cp*' => function () use (&$attempts) {
+        '*mc cp*' => function () use (&$attempts, &$captureSizes, $backup) {
+            $captureSizes[] = $backup->executions()->sole()->size;
+
             return ++$attempts === 1 ? '' : Process::result(errorOutput: 'access denied', exitCode: 1);
         },
         '*' => '',
@@ -260,6 +263,7 @@ it('cleans only the failed object when staged destinations share a bucket', func
 
     (new VolumeBackupJob($backup))->handle();
 
+    expect($captureSizes)->not->toBeEmpty()->each->toBe(128);
     $execution = ScheduledVolumeBackupExecution::query()->sole();
     $live = $execution->s3Replicas()->where('s3_storage_id', $first->id)->sole();
     $failed = $execution->s3Replicas()->where('s3_storage_id', $second->id)->sole();
@@ -341,8 +345,33 @@ it('completes the scheduled occurrence if the archive was saved before the worke
     $job->failed(new RuntimeException('Worker stopped during retention.'));
 
     $this->assertModelMissing($occurrence);
-    expect($execution->refresh()->status)->toBe('success');
+    expect($execution->refresh()->status)->toBe('success')->and($execution->finished_at)->not->toBeNull();
     Notification::assertNothingSent();
+});
+
+it('keeps a completed local archive when the worker stops during replica delivery', function () {
+    [$backup, $storage] = createMultiDestinationVolumeBackup();
+    $backup->team->discordNotificationSettings()->update(['discord_enabled' => true, 'backup_failure_discord_notifications' => true]);
+    $occurrence = ScheduledJobDelivery::create([
+        'schedule_key' => "scheduled-volume-backup:{$backup->id}", 'scheduled_for' => now(),
+        'job_type' => 'volume-backup', 'resource_id' => $backup->id, 'status' => 'enqueued',
+    ]);
+    app(ScheduledJobDeliveryService::class)->claim($occurrence->uuid, $occurrence->uuid);
+    $job = new VolumeBackupJob($backup, $occurrence->uuid);
+    $execution = $backup->executions()->create([
+        'uuid' => $job->archiveExecutionUuid, 'filename' => '/data/coolify/backups/kept.tar.gz',
+        'archive_streamed' => false, 'local_storage_deleted' => false, 'status' => 'running', 'size' => 128,
+    ]);
+    $execution->s3Replicas()->create(['s3_storage_id' => $storage->id, 's3_uploaded' => true]);
+    fakeRemoteProcesses([]);
+    Notification::fake();
+
+    $job->failed(new RuntimeException('Worker stopped during replica delivery.'));
+
+    $this->assertModelMissing($occurrence);
+    expect($execution->refresh()->status)->toBe('success')->and($execution->local_storage_deleted)->toBeFalse();
+    Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), 'kept.tar.gz'));
+    Notification::assertSentTo($backup->team, BackupSuccess::class);
 });
 
 it('rechecks a multipart commit that is still becoming visible after the worker stops', function () {
@@ -889,6 +918,30 @@ it('leaves the full archive in place when deleting its expired differential fail
         ->toThrow(RuntimeException::class, 'Read-only file system');
     Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), 'old-base.tar.gz'));
     expect($old->refresh()->local_storage_deleted)->toBeFalse();
+});
+
+it('keeps the retiring full archive receipt while a replica may still commit', function () {
+    [$backup, $first, $second, $server] = createMultiDestinationVolumeBackup([
+        'disable_local_backup' => true, 'retention_amount_s3' => 1,
+    ]);
+    $base = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/old-base.tar.gz', 'archive_period' => 'old',
+        'local_storage_deleted' => true, 'archive_streamed' => true, 's3_cleanup_pending' => true, 'size' => 128,
+    ]);
+    $base->s3Replicas()->create(['s3_storage_id' => $first->id, 's3_uploaded' => true]);
+    $pending = $base->s3Replicas()->create(['s3_storage_id' => $second->id, 'object_path' => '/data/coolify/backups/old-base-2.tar.gz']);
+    $next = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/new-base.tar.gz', 'archive_period' => 'new',
+        'local_storage_deleted' => true,
+    ]);
+    $next->s3Replicas()->create(['s3_storage_id' => $first->id, 's3_uploaded' => true]);
+    fakeMultiDestinationS3Disks();
+    fakeRemoteProcesses([]);
+
+    app(PruneVolumeBackups::class)->handle($backup, $server, 'volume-backup-test', time() + 30, includeSnapshots: false);
+
+    expect($base->refresh()->hasLiveS3Copies())->toBeFalse()->and($pending->refresh()->s3_storage_deleted)->toBeFalse();
+    Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), '.streams/'.$base->uuid.'/result'));
 });
 
 it('retains the full archive on a destination while its differential receipt is pending', function (array $retention) {
