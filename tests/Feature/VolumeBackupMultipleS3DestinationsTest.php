@@ -5,6 +5,7 @@ use App\Actions\Shared\PruneVolumeBackups;
 use App\Actions\Shared\RunIncrementalVolumeBackup;
 use App\Jobs\VolumeBackupJob;
 use App\Jobs\VolumeBackupRecoveryJob;
+use App\Livewire\Project\Shared\Storages\VolumeBackups;
 use App\Models\Application;
 use App\Models\Environment;
 use App\Models\InstanceSettings;
@@ -19,6 +20,7 @@ use App\Models\ScheduledVolumeBackupExecution;
 use App\Models\Server;
 use App\Models\StandaloneDocker;
 use App\Models\Team;
+use App\Models\User;
 use App\Notifications\Channels\DiscordChannel;
 use App\Notifications\Dto\DiscordMessage;
 use App\Notifications\VolumeBackup\BackupFailed;
@@ -39,6 +41,7 @@ use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Sleep;
+use Livewire\Livewire;
 
 uses(RefreshDatabase::class);
 
@@ -161,7 +164,7 @@ it('streams one full archive directly to all eligible destinations when local co
 });
 
 it('retries delivery of the saved archive without mounting its source or replacing a confirmed object', function (bool $alreadyStored) {
-    [$backup, $source, $target] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    [$backup, $source, $target] = createMultiDestinationVolumeBackup(['disable_local_backup' => true, 'timeout' => 60]);
     $source->update(['endpoint' => 'https://8.8.8.8']);
     $target->update(['endpoint' => 'https://8.8.8.8']);
     $entry = $backup->executions()->create([
@@ -201,7 +204,7 @@ it('retries delivery of the saved archive without mounting its source or replaci
     if ($alreadyStored) {
         Process::assertNothingRan();
     } else {
-        Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'mc cat')
+        Process::assertRan(fn ($process) => $process->timeout <= 60 && str_contains(remoteProcessScript($process), 'mc cat')
             && str_contains(remoteProcessScript($process), $source->bucket.'/'.$from)
             && str_contains(remoteProcessScript($process), $target->bucket.'/'.$to));
     }
@@ -230,6 +233,158 @@ it('waits for the full archive in a destination before retrying its differential
     Process::assertNothingRan();
     expect($entry->refresh()->canRetryDelivery())->toBeTrue()
         ->and($missing->refresh()->message)->toContain('needs the full archive');
+});
+
+it('offers retry in an application history containing only archives', function () {
+    [$backup, $source, $target] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $entry = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/base.tar.gz',
+        'archive_streamed' => true, 'local_storage_deleted' => true, 'size' => 128, 's3_uploaded' => false,
+    ]);
+    $entry->s3Replicas()->create([
+        's3_storage_id' => $source->id, 'object_path' => '/data/coolify/backups/base-source.tar.gz', 's3_uploaded' => true,
+    ]);
+    $entry->s3Replicas()->create([
+        's3_storage_id' => $target->id, 'object_path' => '/data/coolify/backups/base-target.tar.gz', 's3_uploaded' => false,
+    ]);
+    $user = User::factory()->create();
+    $user->teams()->attach($backup->team, ['role' => 'owner']);
+    $this->actingAs($user);
+    session(['currentTeam' => $backup->team]);
+    Bus::fake([VolumeBackupJob::class]);
+
+    $history = Livewire::test(VolumeBackups::class, [
+        'storage' => $backup->backupable, 'resource' => $backup->targetResource(), 'section' => 'executions',
+    ]);
+    $history->call('retryDelivery', $entry->id)->assertDispatched('success');
+    Bus::assertDispatched(VolumeBackupJob::class, fn ($job) => $job->retryExecutionId === $entry->id);
+    $history->assertSee('Retry delivery');
+});
+
+it('retries a skipped differential once its full copy is reconciled', function () {
+    $this->freezeTime();
+    [$backup, $source, $target] = createMultiDestinationVolumeBackup([
+        'backup_mode' => 'incremental', 'full_backup_frequency' => 'weekly', 'disable_local_backup' => true,
+    ]);
+    $source->update(['endpoint' => 'https://8.8.8.8']);
+    $target->update(['endpoint' => 'https://8.8.8.8']);
+    $objects = [];
+    $disk = fakeMultiDestinationS3Disks();
+    $client = fakeMultiDestinationS3Client();
+    $disk->shouldReceive('getClient')->andReturn($client);
+    $client->shouldReceive('listObjectsV2')->andReturnUsing(function ($request) use (&$objects) {
+        $size = $objects[$request['Bucket']][$request['Prefix']] ?? null;
+
+        return new Result($size === null ? [] : ['Contents' => [['Key' => $request['Prefix'], 'Size' => $size]]]);
+    });
+    fakeRemoteProcesses([
+        '*relay_archive*' => "size=128\n{$source->id}=128",
+        '*cat */result*' => "size=128\ndone=1",
+        '*' => '',
+    ]);
+    (new VolumeBackupJob($backup))->handle();
+    $base = $backup->executions()->sole();
+    $sourceKey = ltrim($base->s3Replicas()->where('s3_storage_id', $source->id)->sole()->object_path, '/');
+    $objects[$source->bucket][$sourceKey] = 128;
+
+    fakeRemoteProcesses([
+        '*echo remote*' => 'remote',
+        '*relay_archive*' => "size=64\n{$source->id}=64",
+        '*cat */result*' => "size=64\ndone=1",
+        '*' => '',
+    ]);
+    (new VolumeBackupJob($backup))->handle();
+    $delta = $backup->executions()->whereKeyNot($base->id)->sole();
+    $skipped = $delta->s3Replicas()->where('s3_storage_id', $target->id)->sole();
+    expect($delta->archive_base_id)->toBe($base->id)
+        ->and($skipped->message)->toContain('The full archive is required');
+
+    $targetKey = ltrim($base->s3Replicas()->where('s3_storage_id', $target->id)->sole()->object_path, '/');
+    $objects[$target->bucket][$targetKey] = 128;
+    (new VolumeBackupJob($backup, retryExecutionId: $base->id))->handle();
+
+    expect($base->fresh()->s3_uploaded)->toBeTrue();
+    expect($delta->fresh()->canRetryDelivery())->toBeTrue();
+});
+
+it('keeps the retry receipt and its aggregate consistent if the worker stops', function () {
+    [$backup, $source, $target] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $source->update(['endpoint' => 'https://8.8.8.8']);
+    $target->update(['endpoint' => 'https://8.8.8.8']);
+    $entry = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/base.tar.gz', 'archive_period' => 'weekly-test',
+        'archive_streamed' => true, 'local_storage_deleted' => true, 'size' => 128, 's3_uploaded' => false,
+    ]);
+    $from = 'data/coolify/backups/base-source.tar.gz';
+    $to = 'data/coolify/backups/base-target.tar.gz';
+    $entry->s3Replicas()->create(['s3_storage_id' => $source->id, 'object_path' => '/'.$from, 's3_uploaded' => true]);
+    $missing = $entry->s3Replicas()->create([
+        's3_storage_id' => $target->id, 'object_path' => '/'.$to, 's3_uploaded' => false, 's3_storage_deleted' => true,
+    ]);
+    $disk = fakeMultiDestinationS3Disks();
+    $client = fakeMultiDestinationS3Client();
+    $disk->shouldReceive('getClient')->andReturn($client);
+    $client->shouldReceive('listObjectsV2')->twice()
+        ->with(['Bucket' => $target->bucket, 'Prefix' => $to, 'MaxKeys' => 1])
+        ->andReturn(new Result(['Contents' => [['Key' => $to, 'Size' => 128]]]));
+    fakeRemoteProcesses([
+        '*relay_archive*' => "size=128\n{$target->id}=128",
+        '*' => '',
+    ]);
+
+    $once = true;
+    Event::listen('eloquent.updating: '.ScheduledVolumeBackupExecution::class, function ($receipt) use (&$once) {
+        if ($once && $receipt->isDirty('s3_uploaded') && $receipt->s3_uploaded) {
+            $once = false;
+            throw new RuntimeException('worker stopped before saving aggregate');
+        }
+    });
+    $newJob = fn () => new VolumeBackupJob($backup->fresh(), retryExecutionId: $entry->id);
+    $newJob()->handle();
+    expect($missing->fresh()->s3_uploaded)->toBeFalse()
+        ->and($entry->fresh()->s3_uploaded)->toBeFalse()
+        ->and($entry->canRetryDelivery())->toBeTrue();
+    $newJob()->handle();
+    expect($missing->fresh()->s3_uploaded)->toBeTrue()
+        ->and($entry->fresh()->s3_uploaded)->toBeTrue();
+});
+
+it('uses a readable copy when listing succeeds at an unreadable source', function () {
+    [$backup, $source, $target] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $source->update(['endpoint' => 'https://8.8.8.8']);
+    $target->update(['endpoint' => 'https://8.8.8.8']);
+    $entry = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/base.tar.gz', 'archive_period' => 'weekly-test',
+        'archive_streamed' => true, 'local_storage_deleted' => true, 'size' => 128, 's3_uploaded' => false,
+    ]);
+    $from = 'data/coolify/backups/base-source.tar.gz';
+    $to = 'data/coolify/backups/base-target.tar.gz';
+    $entry->s3Replicas()->create(['s3_storage_id' => $source->id, 'object_path' => '/'.$from, 's3_uploaded' => true]);
+    $missing = $entry->s3Replicas()->create([
+        's3_storage_id' => $target->id, 'object_path' => '/'.$to, 's3_uploaded' => false, 's3_storage_deleted' => true,
+    ]);
+    $alternate = $source->replicate();
+    $alternate->forceFill(['uuid' => new_public_id(), 'name' => 'readable source', 'bucket' => 'readable-bucket'])->save();
+    $entry->s3Replicas()->create(['s3_storage_id' => $alternate->id, 'object_path' => '/alternate.tar.gz', 's3_uploaded' => true]);
+    $disk = fakeMultiDestinationS3Disks();
+    $client = fakeMultiDestinationS3Client();
+    $disk->shouldReceive('getClient')->andReturn($client);
+    $client->shouldReceive('listObjectsV2')->twice()
+        ->with(['Bucket' => $target->bucket, 'Prefix' => $to, 'MaxKeys' => 1])
+        ->andReturn(new Result);
+    $client->shouldReceive('listObjectsV2')->times(1)
+        ->with(['Bucket' => $source->bucket, 'Prefix' => $from, 'MaxKeys' => 1])
+        ->andReturn(new Result(['Contents' => [['Key' => $from, 'Size' => 128]]]));
+    $client->shouldReceive('listObjectsV2')->with(['Bucket' => $alternate->bucket, 'Prefix' => 'alternate.tar.gz', 'MaxKeys' => 1])
+        ->andReturn(new Result(['Contents' => [['Key' => 'alternate.tar.gz', 'Size' => 128]]]));
+    fakeRemoteProcesses([
+        '*mc cat*first-bucket*' => Process::result(errorOutput: 'Access denied to GetObject', exitCode: 1),
+        '*relay_archive*' => "size=128\n{$target->id}=128",
+        '*' => '',
+    ]);
+    (new VolumeBackupJob($backup, retryExecutionId: $entry->id))->handle();
+    expect($missing->fresh()->message)->toBeNull();
+    expect($missing->fresh()->s3_uploaded)->toBeTrue();
 });
 
 it('keeps the only streamed archive if the worker stops after recording its size', function () {

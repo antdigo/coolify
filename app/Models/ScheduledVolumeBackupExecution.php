@@ -182,6 +182,20 @@ class ScheduledVolumeBackupExecution extends BaseModel
                 && $replica->s3?->supportsVolumeArchiveStreaming());
     }
 
+    public function archiveDeliveryPath(VolumeBackupS3Replica $replica): ?string
+    {
+        if ($replica->object_path !== null) {
+            return $replica->object_path;
+        }
+
+        // Older differentials did not store the object key when a destination lacked the full archive.
+        if ($this->archive_streamed && $this->archive_base_id && str_ends_with((string) $this->filename, '.tar.gz')) {
+            return substr($this->filename, 0, -strlen('.tar.gz')).'-'.$replica->s3_storage_id.'.tar.gz';
+        }
+
+        return null;
+    }
+
     /** @param list<int>|null $currentDestinationIds
      * @return Collection<int, VolumeBackupS3Replica>
      */
@@ -191,7 +205,7 @@ class ScheduledVolumeBackupExecution extends BaseModel
 
         return $this->s3Replicas->whereInStrict('s3_storage_id', $currentDestinationIds)
             ->filter(fn (VolumeBackupS3Replica $replica): bool => $replica->s3_uploaded !== true
-                && filled($replica->object_path) && $replica->s3?->supportsVolumeArchiveStreaming());
+                && $replica->s3?->supportsVolumeArchiveStreaming() && $this->archiveDeliveryPath($replica) !== null);
     }
 
     /** @param list<int>|null $currentDestinationIds */

@@ -511,8 +511,7 @@ class VolumeBackups extends Component
 
         return view('livewire.project.shared.storages.volume-backups', [
             'executions' => $executions ?? collect(),
-            'currentDestinationIds' => $this->section === 'executions' && $executions?->getCollection()->contains('backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL)
-                ? $this->backup->snapshotDestinationIds() : [],
+            'currentDestinationIds' => $this->section === 'executions' ? ($this->backup?->snapshotDestinationIds() ?? []) : [],
             'latestExecution' => $this->backup?->executions()->first(),
             's3Downloads' => $this->s3BackupDownloadsEnabled(),
             'deleteScheduleCheckboxes' => [
