@@ -40,6 +40,12 @@ jobs:
           # These tests render Blade without a browser or frontend assets.
           printf '%s\n' http://127.0.0.1:5173 > public/hot
           vendor/bin/pest --compact \
+            tests/Feature/VolumeBackupTest.php \
+            tests/Feature/VolumeBackupRecoveryBoundsTest.php \
+            tests/Feature/VolumeBackupRecoveryMissingContainerTest.php \
+            tests/Feature/BackupRunSafetyTest.php \
+            tests/Unit/RcloneTransferTest.php \
+            tests/Unit/ServerTransfer/ServerTransferS3DestinationsTest.php \
             tests/Feature/VolumeBackupMultipleS3DestinationsTest.php \
             tests/Feature/Api/VolumeBackupScheduleApiTest.php \
             tests/Feature/BackupS3DestinationsFormTest.php \
