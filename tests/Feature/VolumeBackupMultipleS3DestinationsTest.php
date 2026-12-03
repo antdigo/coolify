@@ -699,6 +699,61 @@ it('shows the source warning after all late copies arrive', function () {
     ])->assertSee('Partial source')->assertSee('The source changed')->assertDontSee('Storage upload failed');
 });
 
+it('clears the worker error after S3 delivery and a later container restart', function () {
+    [$backup, $source, $target] = createMultiDestinationVolumeBackup([
+        'disable_local_backup' => true, 'stop_during_backup' => true,
+    ]);
+    $job = new VolumeBackupJob($backup);
+    $entry = $backup->executions()->create([
+        'uuid' => $job->archiveExecutionUuid, 'filename' => '/data/coolify/backups/full.tar.gz',
+        'archive_streamed' => true, 'local_storage_deleted' => true, 'status' => 'running',
+        'stop_recovery_pending' => true, 's3_cleanup_pending' => true,
+    ]);
+    $from = 'data/coolify/backups/source.tar.gz';
+    $to = 'data/coolify/backups/target.tar.gz';
+    $confirmed = $entry->s3Replicas()->create(['s3_storage_id' => $source->id, 'object_path' => '/'.$from]);
+    $missing = $entry->s3Replicas()->create(['s3_storage_id' => $target->id, 'object_path' => '/'.$to]);
+    $disk = fakeMultiDestinationS3Disks();
+    $client = fakeMultiDestinationS3Client();
+    $disk->shouldReceive('getClient')->andReturn($client);
+    $client->shouldReceive('listObjectsV2')->once()
+        ->with(['Bucket' => $target->bucket, 'Prefix' => $to, 'MaxKeys' => 1])
+        ->andReturn(new Result);
+    Bus::fake([VolumeBackupRecoveryJob::class]);
+    fakeRemoteProcesses([
+        '*docker start*' => Process::result(errorOutput: 'SSH connection failed while restarting a container', exitCode: 255),
+        '*cat */result*' => "size=128\n{$source->id}=128\ncaptured_at=100\nchecked_at=105",
+        '*' => '',
+    ]);
+    $job->failed(new RuntimeException('Worker stopped before the object was visible.'));
+    expect($entry->fresh()->s3_cleanup_pending)->toBeTrue()
+        ->and($entry->fresh()->stop_recovery_pending)->toBeTrue();
+
+    fakeRemoteProcesses([
+        '*docker start*' => Process::result(errorOutput: 'SSH connection failed while restarting a container', exitCode: 255),
+        '*cat */result*' => "size=128\n{$source->id}=128\n{$target->id}=128\ncaptured_at=100\nchecked_at=110",
+        '*' => '',
+    ]);
+    VolumeBackupRecoveryJob::recoverWithBounds($entry);
+    expect($confirmed->fresh()->s3_uploaded)->toBeTrue()
+        ->and($missing->fresh()->s3_uploaded)->toBeTrue()
+        ->and($entry->fresh()->s3_cleanup_pending)->toBeFalse()
+        ->and($entry->fresh()->stop_recovery_pending)->toBeTrue();
+
+    fakeRemoteProcesses([]);
+    VolumeBackupRecoveryJob::recoverWithBounds($entry);
+    expect($entry->fresh()->status)->toBe('success')
+        ->and($entry->fresh()->s3_uploaded)->toBeTrue()
+        ->and($entry->fresh()->hasPendingRecovery())->toBeFalse();
+    $user = User::factory()->create();
+    $user->teams()->attach($backup->team, ['role' => 'owner']);
+    $this->actingAs($user);
+    session(['currentTeam' => $backup->team]);
+    Livewire::test(VolumeBackups::class, [
+        'storage' => $backup->backupable, 'resource' => $backup->targetResource(), 'section' => 'executions',
+    ])->assertSee('Success')->assertDontSee('Worker stopped before the object was visible.');
+});
+
 it('sends a checksum even when a streaming key cannot read the bucket lock configuration', function () {
     [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     $disk = fakeMultiDestinationS3Disks();

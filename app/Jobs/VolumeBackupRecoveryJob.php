@@ -166,6 +166,20 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             }
         }
 
+        if ($failure === null && $execution->archive_streamed && $execution->status === 'success' && ! $execution->hasPendingRecovery()) {
+            $warnings = [];
+            if ($execution->s3_uploaded !== true) {
+                $warnings[] = 'Some destinations still have no copy of this archive.';
+            }
+            if ($execution->source_incomplete) {
+                $warnings[] = self::SOURCE_CHANGED_WARNING;
+            }
+            if (str_contains($execution->message ?? '', self::SKIPPED_CONTAINERS_WARNING)) {
+                $warnings[] = self::SKIPPED_CONTAINERS_WARNING;
+            }
+            $execution->update(['message' => $warnings === [] ? null : implode(' ', $warnings)]);
+        }
+
         return $failure;
     }
 
@@ -521,19 +535,6 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             return;
         }
 
-        if ($execution->status === 'success' && ! $execution->stop_recovery_pending) {
-            $warnings = [];
-            if ($execution->s3_uploaded !== true) {
-                $warnings[] = 'Some destinations still have no copy of this archive.';
-            }
-            if ($execution->source_incomplete) {
-                $warnings[] = self::SOURCE_CHANGED_WARNING;
-            }
-            if (str_contains($execution->message ?? '', self::SKIPPED_CONTAINERS_WARNING)) {
-                $warnings[] = self::SKIPPED_CONTAINERS_WARNING;
-            }
-            $execution->message = $warnings === [] ? null : implode(' ', $warnings);
-        }
         $execution->update(['s3_cleanup_pending' => false]);
         self::clearStreamState($execution, $server);
     }
