@@ -117,31 +117,113 @@ it('sizes the upload parts of a large archive for providers that allow only 1000
     }
 });
 
-it('archives locally and uploads to every destination instead of streaming', function () {
+it('streams one full archive directly to all eligible destinations when local copies are off', function () {
     [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     fakeMultiDestinationS3Disks();
     fakeRemoteProcesses([
-        '*du -b*' => '128',
+        '*tee*' => "size=128\n{$first->id}=128\n{$second->id}=128",
         '*' => '',
     ]);
 
     (new VolumeBackupJob($backup))->handle();
 
     $execution = ScheduledVolumeBackupExecution::query()->sole();
-    Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), 'mc pipe'));
-    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'tar -I') && str_contains(remoteProcessScript($process), ' > '));
-    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'mc cp') && str_contains(remoteProcessScript($process), 'temporary/first-bucket/'));
-    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'mc cp') && str_contains(remoteProcessScript($process), 'temporary/second-bucket/'));
-    Process::assertRan(fn ($process) => preg_match("/rm -f '[^']+\\.tar\\.gz'/", remoteProcessScript($process)) === 1);
+    Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), 'du -b')
+        || str_contains(remoteProcessScript($process), 'mc cp'));
+    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'tee')
+        && substr_count(remoteProcessScript($process), 'tar -I') === 1
+        && str_contains(remoteProcessScript($process), 'first-bucket')
+        && str_contains(remoteProcessScript($process), 'second-bucket'));
     expect($execution->status)->toBe('success')
-        ->and($execution->s3_storage_id)->toBe($first->id)
-        ->and($execution->s3_uploaded)->toBeTrue()
+        ->and($execution->size)->toBe(128)
         ->and($execution->local_storage_deleted)->toBeTrue()
-        ->and($execution->s3Replicas()->orderBy('s3_storage_id')->get()->map->only(['s3_storage_id', 's3_uploaded'])->all())->toBe([
-            ['s3_storage_id' => $first->id, 's3_uploaded' => true],
-            ['s3_storage_id' => $second->id, 's3_uploaded' => true],
-        ]);
+        ->and($execution->s3Replicas()->where('s3_uploaded', true)->count())->toBe(2);
 });
+
+it('keeps the usable copy when one direct recipient fails', function (bool $firstFailed) {
+    [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    fakeMultiDestinationS3Disks();
+    [$failed, $survived] = $firstFailed ? [$first, $second] : [$second, $first];
+    fakeRemoteProcesses([
+        '*tee*' => "size=128\n{$survived->id}=128",
+        '*' => '',
+    ]);
+
+    (new VolumeBackupJob($backup))->handle();
+
+    $execution = ScheduledVolumeBackupExecution::query()->sole();
+    expect($execution->status)->toBe('success')
+        ->and($execution->message)->toContain($failed->name)
+        ->and($execution->local_storage_deleted)->toBeTrue()
+        ->and($execution->s3Replicas()->where('s3_storage_id', $failed->id)->sole()->s3_uploaded)->toBeFalse()
+        ->and($execution->s3Replicas()->where('s3_storage_id', $survived->id)->sole()->s3_uploaded)->toBeTrue();
+})->with([true, false]);
+
+it('records a failed execution when no direct recipient completes the archive', function () {
+    [$backup] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    fakeMultiDestinationS3Disks();
+    fakeRemoteProcesses([
+        '*tee*' => 'size=128',
+        '*' => '',
+    ]);
+
+    expect(fn () => (new VolumeBackupJob($backup))->handle())->toThrow(RuntimeException::class, 'Storage upload failed');
+
+    $execution = ScheduledVolumeBackupExecution::query()->sole();
+    expect($execution->status)->toBe('failed')
+        ->and($execution->local_storage_deleted)->toBeTrue()
+        ->and($execution->s3Replicas()->where('s3_uploaded', true)->exists())->toBeFalse();
+});
+
+it('records the healthy stream when another destination is deleted during the upload', function () {
+    [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    fakeMultiDestinationS3Disks();
+    fakeRemoteProcesses([
+        '*tee*' => function () use ($first, $second) {
+            $first->delete();
+
+            return "size=128\n{$second->id}=128";
+        },
+        '*' => '',
+    ]);
+
+    (new VolumeBackupJob($backup))->handle();
+
+    $execution = ScheduledVolumeBackupExecution::query()->sole();
+    expect($execution->status)->toBe('success')
+        ->and($execution->filename)->not->toBeNull()
+        ->and($execution->s3Replicas()->where('s3_storage_id', $second->id)->sole()->s3_uploaded)->toBeTrue();
+});
+
+it('selects only workload containers before starting a streaming helper', function (bool $multiple) {
+    [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true, 'stop_during_backup' => true]);
+    if (! $multiple) {
+        $backup->syncS3Storages([$first->id]);
+    }
+    fakeMultiDestinationS3Disks();
+    $helperStarted = false;
+    fakeRemoteProcesses([
+        '*docker ps -q*' => function () use (&$helperStarted) {
+            expect($helperStarted)->toBeFalse();
+
+            return 'abc123';
+        },
+        '*docker run -d --rm --name*' => function () use (&$helperStarted) {
+            $helperStarted = true;
+
+            return '';
+        },
+        '*tee*' => "size=128\n{$first->id}=128\n{$second->id}=128",
+        '*mc pipe*' => '128',
+        '*' => '',
+    ]);
+
+    (new VolumeBackupJob($backup))->handle();
+
+    expect($helperStarted)->toBeTrue();
+    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'for container in abc123; do')
+        && str_contains(remoteProcessScript($process), 'docker stop'));
+})->with([true, false]);
 
 it('signs each upload with the region of its destination', function () {
     [$backup, $first] = createMultiDestinationVolumeBackup();
@@ -170,7 +252,7 @@ it('signs each upload with the region of its destination', function () {
 });
 
 it('keeps the local archive and cleans the partial upload when one destination fails', function () {
-    [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    [$backup, $first, $second] = createMultiDestinationVolumeBackup();
     $backup->team->discordNotificationSettings()->update(['discord_enabled' => true, 'backup_success_discord_notifications' => true, 'backup_failure_discord_notifications' => true]);
     fakeMultiDestinationS3Disks();
     fakeRemoteProcesses([

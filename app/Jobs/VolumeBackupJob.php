@@ -22,6 +22,7 @@ use App\Services\HorizonNodeDrainer;
 use App\Services\RcloneTransfer;
 use App\Services\ScheduledJobDeliveryService;
 use App\Services\Security\SensitiveDataRedactor;
+use App\Support\BackupArchiveStream;
 use App\Support\BackupCompression;
 use Carbon\Carbon;
 use Illuminate\Bus\Queueable;
@@ -140,13 +141,13 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         }
         BackupCreated::dispatch($team->id);
 
-        $filename = str($this->backup->targetType())->lower().'-'.str($this->backup->targetName())->slug().'-'.Carbon::now()->timestamp.'.tar.gz';
-        $backupLocation = $backupDirectory.'/'.$filename;
+        // The cURL fallback needs a known file size before it can upload.
+        $streamToS3 = $this->backup->disable_local_backup && $destinations->isNotEmpty()
+            && $destinations->every(fn (S3Storage $storage) => $storage->isS3() && ! $storage->usesCurlTransfer());
+        $streamToMultiple = $streamToS3 && $destinations->count() > 1;
+        $archiveName = str($this->backup->targetType())->lower().'-'.str($this->backup->targetName())->slug().'-'.Carbon::now()->timestamp;
+        $backupLocation = $backupDirectory.'/'.$archiveName.($streamToMultiple ? '-'.$this->execution->uuid : '').'.tar.gz';
         $this->execution->update(['filename' => $backupLocation]);
-        // Streaming writes no local archive, so it can upload to one destination only. Only S3 storages stream, and a
-        // curl upload needs the size of the file before it starts, so it cannot stream.
-        $streamToS3 = $this->backup->disable_local_backup && $destinations->count() === 1
-            && $destinations->first()->isS3() && ! $destinations->first()->usesCurlTransfer();
 
         try {
             $source = $this->backup->sourcePath();
@@ -158,24 +159,31 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 ? 'docker volume inspect '.escapeshellarg($source).' >/dev/null'
                 : 'test -d '.escapeshellarg($source);
 
+            $containers = $this->backup->stop_during_backup ? $this->containersUsingVolume($source, $server) : [];
             $archiveScript = self::archiveScript($compressionCpuPercentage);
-            if ($streamToS3) {
-                $this->execution->update(['local_storage_deleted' => true]);
-                $streamS3 = $destinations->first();
-                $streamS3->testConnection(shouldSave: true);
-                $streamResolveOptions = $streamS3->minioClientResolveOptions($server, $image);
-                $archiveCommand = $this->streamToS3Command($streamS3, $archiveScript, $backupLocation, $containerName, $streamResolveOptions);
-                $this->execution->update(['s3_cleanup_pending' => true]);
-            } else {
-                $archiveCommand = 'docker run --rm --name '.escapeshellarg($containerName)
-                    .' -v '.escapeshellarg($source.':/volume:ro')
-                    .' '.escapeshellarg($image)
-                    .' sh -c '.escapeshellarg($archiveScript)
-                    .' > '.escapeshellarg($backupLocation);
-            }
+            try {
+                if ($streamToS3) {
+                    $this->execution->update(['local_storage_deleted' => true]);
+                    if ($streamToMultiple) {
+                        $this->startStreamHelper($verifySourceCommand, $source, $containerName, $image, $server, expiresIn: max(1, $deadline - time() + 10));
+                        $archiveCommand = $this->streamToMultipleS3Command($destinations, $archiveScript, $backupLocation, $containerName, $image, $server, $deadline);
+                    } else {
+                        $streamS3 = $destinations->first();
+                        $streamS3->testConnection(shouldSave: true);
+                        $streamResolveOptions = $streamS3->minioClientResolveOptions($server, $image);
+                        $this->startStreamHelper($verifySourceCommand, $source, $containerName, $image, $server, $streamS3->minioClientEnvOptions());
+                        $this->setMinioClientAlias($server, $containerName, $streamS3, $streamResolveOptions);
+                        $archiveCommand = $this->streamToS3Command($streamS3, $archiveScript, $backupLocation, $containerName, $streamResolveOptions);
+                    }
+                    $this->execution->update(['s3_cleanup_pending' => true]);
+                } else {
+                    $archiveCommand = 'docker run --rm --name '.escapeshellarg($containerName)
+                        .' -v '.escapeshellarg($source.':/volume:ro')
+                        .' '.escapeshellarg($image)
+                        .' sh -c '.escapeshellarg($archiveScript)
+                        .' > '.escapeshellarg($backupLocation);
+                }
 
-            if ($this->backup->stop_during_backup) {
-                $containers = $this->containersUsingVolume($source, $server);
                 if ($containers !== []) {
                     $this->execution->update(['stop_recovery_pending' => true]);
                     $archiveCommand = $this->archiveWithStoppedContainers(
@@ -184,17 +192,17 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                         VolumeBackupRecoveryJob::stateFile($this->execution),
                     );
                 }
-            }
 
-            try {
-                if ($streamToS3) {
-                    $this->startStreamHelper($streamS3, $verifySourceCommand, $source, $containerName, $image, $server, $streamResolveOptions);
+                $captureTimeout = $streamToMultiple ? $deadline - time() - 5 : $this->timeout;
+                if ($captureTimeout < 1) {
+                    throw new \RuntimeException('The volume backup reached its time limit.', 124);
                 }
+
                 $archiveOutput = instant_remote_process(array_filter([
                     $verifySourceCommand,
                     $streamToS3 ? null : 'mkdir -p '.escapeshellarg($backupDirectory),
                     $archiveCommand,
-                ]), $server, timeout: $this->timeout, disableMultiplexing: true);
+                ]), $server, timeout: $captureTimeout, disableMultiplexing: true, maxAttempts: $streamToMultiple ? 1 : null);
             } finally {
                 if ($streamToS3) {
                     instant_remote_process(['docker rm -f '.escapeshellarg($containerName).' >/dev/null 2>&1 || true'], $server, throwError: false, disableMultiplexing: true);
@@ -205,8 +213,9 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 'stop_recovery_pending' => false,
             ]);
 
+            $streamResults = $streamToMultiple ? $this->readStreamResults((string) $archiveOutput) : [];
             $size = $streamToS3
-                ? (int) str($archiveOutput)->trim()->afterLast("\n")->toString()
+                ? ($streamToMultiple ? ($streamResults['size'] ?? 0) : (int) str($archiveOutput)->trim()->afterLast("\n")->toString())
                 : (int) instant_remote_process(
                     ['du -b '.escapeshellarg($backupLocation).' | cut -f1'],
                     $server,
@@ -222,43 +231,46 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             $s3Uploaded = false;
             $s3CleanupPending = false;
             $localStorageDeleted = $streamToS3;
+            $uploadErrors = [];
 
-            if ($streamToS3) {
+            if ($streamToMultiple) {
+                $uploadErrors = $this->recordStreamResults($destinations, $streamResults, $size);
+                $s3Uploaded = $uploadErrors === [];
+            } elseif ($streamToS3) {
                 $s3Uploaded = true;
                 $this->execution->s3Replicas()->update(['s3_uploaded' => true]);
                 $this->execution->refreshS3Summary();
-                $this->execution->update(['s3_cleanup_pending' => false]);
             } elseif ($this->backup->save_s3 && $destinations->isEmpty()) {
                 $uploadFailed = true;
                 $warning = 'Storage upload failed: The selected backup storage no longer exists.';
             } elseif ($this->backup->save_s3) {
-                $s3CleanupPending = true;
                 $this->execution->update(['s3_cleanup_pending' => true]);
                 $uploadErrors = $this->uploadToDestinations($backupLocation, $size, $backupDirectory, $server);
                 $s3Uploaded = $uploadErrors === [];
+            }
 
-                if ($s3Uploaded) {
-                    $s3CleanupPending = false;
-                } else {
-                    $uploadFailed = true;
-                    $warning = 'Storage upload failed: '.implode(' ', $uploadErrors);
-
-                    try {
-                        VolumeBackupRecoveryJob::cleanupS3Upload($this->execution);
-                        $s3CleanupPending = false;
-                    } catch (Throwable $cleanupException) {
-                        VolumeBackupRecoveryJob::dispatch($this->execution);
-                        $warning .= ' Partial storage upload cleanup failed: '.$cleanupException->getMessage();
-                    }
+            if ($uploadErrors !== []) {
+                $uploadFailed = true;
+                $warning = 'Storage upload failed: '.implode(' ', $uploadErrors);
+                if ($streamToMultiple && count($uploadErrors) === $destinations->count()) {
+                    throw new \RuntimeException($warning);
                 }
 
-                if ($s3Uploaded && $this->backup->disable_local_backup) {
-                    try {
-                        deleteBackupsLocally($backupLocation, $server, throwError: true);
-                        $localStorageDeleted = true;
-                    } catch (Throwable $exception) {
-                        $warning = 'Storage upload succeeded, but the local archive could not be deleted: '.$exception->getMessage();
-                    }
+                try {
+                    VolumeBackupRecoveryJob::cleanupS3Upload($this->execution);
+                } catch (Throwable $cleanupException) {
+                    $s3CleanupPending = true;
+                    VolumeBackupRecoveryJob::dispatch($this->execution);
+                    $warning .= ' Partial storage upload cleanup failed: '.$cleanupException->getMessage();
+                }
+            }
+
+            if (! $streamToS3 && $s3Uploaded && $this->backup->disable_local_backup) {
+                try {
+                    deleteBackupsLocally($backupLocation, $server, throwError: true);
+                    $localStorageDeleted = true;
+                } catch (Throwable $exception) {
+                    $warning = 'Storage upload succeeded, but the local archive could not be deleted: '.$exception->getMessage();
                 }
             }
 
@@ -767,31 +779,30 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
     }
 
     /**
-     * Starts the helper container that streams the volume to S3 and sets its mc alias. The archive then
-     * runs in it with `docker exec`, so the S3 keys are never part of a command line.
+     * Mounts the backup source read-only for a streaming capture.
      */
-    private function startStreamHelper(S3Storage $s3, string $verifySourceCommand, string $source, string $containerName, string $image, Server $server, string $resolveOptions): void
+    private function startStreamHelper(string $verifySourceCommand, string $source, string $containerName, string $image, Server $server, string $environment = '', ?int $expiresIn = null): void
     {
         instant_remote_process([
             $verifySourceCommand,
             'docker rm -f '.escapeshellarg($containerName).' >/dev/null 2>&1 || true',
             'docker run -d --rm --name '.escapeshellarg($containerName)
-                .' '.$s3->minioClientEnvOptions()
+                .' '.$environment
                 .' -v '.escapeshellarg($source.':/volume:ro')
-                .' '.escapeshellarg($image).' >/dev/null',
+                .($expiresIn === null ? '' : ' --entrypoint sleep')
+                .' '.escapeshellarg($image).($expiresIn === null ? '' : ' '.$expiresIn).' >/dev/null',
         ], $server, timeout: $this->timeout, disableMultiplexing: true);
-        $this->setMinioClientAlias($server, $containerName, $s3, $resolveOptions);
     }
 
     /**
-     * Sets the `temporary` mc alias in a helper container. The S3 keys go to mc through the stdin of the
+     * Sets an mc alias in a helper container. The S3 keys go to mc through the stdin of the
      * SSH process, so they are not in the arguments of any process on Coolify or on the server.
      */
-    private function setMinioClientAlias(Server $server, string $container, S3Storage $s3, string $resolveOptions): void
+    private function setMinioClientAlias(Server $server, string $container, S3Storage $s3, string $resolveOptions, string $alias = 'temporary', string $environment = '', ?int $maximumSeconds = null): void
     {
-        $remoteCommand = ($server->isNonRoot() ? 'sudo ' : '').'docker exec -i '.escapeshellarg($container)
-            .' mc alias set'.$resolveOptions.$s3->minioClientAliasOptions().' temporary '.escapeshellarg($s3->endpoint).' >/dev/null';
-        $timeout = (int) config('constants.ssh.command_timeout');
+        $remoteCommand = ($server->isNonRoot() ? 'sudo ' : '').'docker exec -i'.($environment === '' ? '' : ' '.$environment).' '.escapeshellarg($container)
+            .' mc alias set'.$resolveOptions.$s3->minioClientAliasOptions().' '.escapeshellarg($alias).' '.escapeshellarg($s3->endpoint).' >/dev/null';
+        $timeout = min($maximumSeconds ?? PHP_INT_MAX, (int) config('constants.ssh.command_timeout'));
 
         SshRetryHandler::retry(
             function () use ($server, $remoteCommand, $s3, $timeout) {
@@ -806,7 +817,84 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 'server' => $server->ip,
                 'function' => 'setMinioClientAlias',
             ],
+            maxAttempts: $maximumSeconds === null ? null : 1,
         );
+    }
+
+    private function streamToMultipleS3Command(Collection $destinations, string $archive, string $location, string $container, string $image, Server $server, int $deadline): string
+    {
+        $uploads = [];
+        foreach ($destinations as $storage) {
+            if ($deadline - time() <= 5) {
+                throw new \RuntimeException('The volume backup reached its time limit.', 124);
+            }
+
+            try {
+                $storage->testConnection(shouldSave: true);
+                $alias = 'destination'.$storage->id;
+                $resolve = $storage->minioClientResolveOptions($server, $image);
+                $remaining = $deadline - time() - 5;
+                if ($remaining < 1) {
+                    throw new \RuntimeException('The volume backup reached its time limit.', 124);
+                }
+                $this->setMinioClientAlias($server, $container, $storage, $resolve, $alias, $storage->minioClientEnvOptions(), min(15, $remaining));
+
+                $bucket = escapeshellarg($alias.'/'.$storage->bucket);
+                $object = escapeshellarg($alias.'/'.$storage->bucket.$location);
+                $env = 'export MC_REGION='.escapeshellarg($storage->region ?: 'us-east-1').'; '
+                    .($storage->skip_tls_verification ? 'export MC_INSECURE=true; ' : '');
+                $retention = instant_remote_process([
+                    'docker exec '.$storage->minioClientEnvOptions().' '.escapeshellarg($container)
+                        .' mc retention info --default --json'.$resolve.' '.$bucket,
+                ], $server, throwError: false, timeout: 5, disableMultiplexing: true, maxAttempts: 1);
+                $checksum = str_contains((string) $retention, '"enabled":"Enabled"') ? S3Storage::MINIO_CLIENT_CHECKSUM_OPTION : '';
+                $uploads[$storage->id] = $env.'set -o pipefail; '
+                    .'mc pipe'.$resolve.$checksum.' '.$object.' >/dev/null 2>&1 || cat >/dev/null; '
+                    .'mc stat --json'.$resolve.' '.$object.' | sed -n '.escapeshellarg('s/.*"size":\([0-9][0-9]*\).*/\1/p');
+            } catch (Throwable $exception) {
+                $this->execution->s3Replicas()->where('s3_storage_id', $storage->id)->update([
+                    's3_uploaded' => false,
+                    's3_storage_deleted' => true,
+                    'message' => $this->redact($exception->getMessage()),
+                ]);
+            }
+        }
+
+        if ($uploads === []) {
+            throw new \RuntimeException('None of the selected S3 storages could be reached.');
+        }
+
+        return 'docker exec '.escapeshellarg($container).' '.BackupArchiveStream::command($archive, $uploads);
+    }
+
+    /** @return array<int|string, int> */
+    private function readStreamResults(string $output): array
+    {
+        preg_match_all('/^(size|[0-9]+)=([0-9]+)$/m', $output, $matches, PREG_SET_ORDER);
+        $results = [];
+        foreach ($matches as [, $key, $bytes]) {
+            $results[$key] = (int) $bytes;
+        }
+
+        return $results;
+    }
+
+    /** @return list<string> */
+    private function recordStreamResults(Collection $destinations, array $results, int $size): array
+    {
+        $errors = [];
+        foreach ($this->execution->s3Replicas()->get() as $replica) {
+            $uploaded = ($results[$replica->s3_storage_id] ?? null) === $size;
+            $message = $uploaded ? null : ($replica->message ?: 'Archive stream did not complete.');
+            $replica->update(['s3_uploaded' => $uploaded, 'message' => $message]);
+            if (! $uploaded) {
+                $errors[] = ($destinations->firstWhere('id', $replica->s3_storage_id)?->name ?? 'Deleted storage').': '.$message;
+            }
+        }
+
+        $this->execution->refreshS3Summary();
+
+        return $errors;
     }
 
     private function streamToS3Command(S3Storage $s3, string $archiveScript, string $backupLocation, string $containerName, string $resolveOptions): string
