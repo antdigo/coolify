@@ -102,7 +102,7 @@ function fakeMultiDestinationS3Client(): S3Client
 {
     $client = Mockery::mock(S3Client::class);
     $client->shouldReceive('getObjectLockConfiguration')->byDefault()->andReturn(new Result);
-    $client->shouldReceive('listObjectsV2')->withArgs(fn (array $query) => isset($query['Delimiter']))->byDefault()->andReturn(new Result);
+    $client->shouldReceive('listObjectsV2')->byDefault()->andReturn(new Result);
 
     return $client;
 }
@@ -378,6 +378,36 @@ it('keeps a completed local archive when the worker stops during replica deliver
 it('rechecks a multipart commit that is still becoming visible after the worker stops', function () {
     [$backup, $first] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     $execution = $backup->executions()->create([
+it('reconciles an interrupted staged upload before removing the complete archive', function (bool $committed) {
+    [$backup, $storage] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $storage->update(['endpoint' => 'https://8.8.8.8/storage/v1/s3']);
+    $job = new VolumeBackupJob($backup);
+    $execution = $backup->executions()->create([
+        'uuid' => $job->archiveExecutionUuid, 'filename' => '/data/coolify/backups/staged.tar.gz',
+        'archive_streamed' => false, 'local_storage_deleted' => false, 'status' => 'running',
+        's3_cleanup_pending' => true, 'size' => 128,
+    ]);
+    $replica = $execution->s3Replicas()->create([
+        's3_storage_id' => $storage->id, 'object_path' => '/data/coolify/backups/staged-copy.tar.gz',
+    ]);
+    $key = ltrim($replica->object_path, '/');
+    $disk = fakeMultiDestinationS3Disks();
+    $client = fakeMultiDestinationS3Client();
+    $disk->shouldReceive('getClient')->andReturn($client);
+    $client->shouldReceive('listObjectsV2')->once()
+        ->with(['Bucket' => $storage->bucket, 'Prefix' => $key, 'MaxKeys' => 1])
+        ->andReturn(new Result($committed ? ['Contents' => [['Key' => $key, 'Size' => 128]]] : []));
+    fakeRemoteProcesses([]);
+
+    $job->failed(new RuntimeException('Worker stopped during replica delivery.'));
+
+    $disk->shouldNotHaveReceived('delete');
+    expect($execution->refresh()->status)->toBe('success')
+        ->and($execution->filename)->toBe('/data/coolify/backups/staged.tar.gz')
+        ->and($execution->local_storage_deleted)->toBe($committed)
+        ->and($replica->refresh()->s3_uploaded)->toBe($committed);
+})->with(['committed' => true, 'missing' => false]);
+
         'filename' => '/data/coolify/backups/recover.tar.gz',
         'local_storage_deleted' => true, 's3_cleanup_pending' => true, 'status' => 'failed',
     ]);

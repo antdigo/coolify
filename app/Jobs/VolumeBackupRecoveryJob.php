@@ -359,14 +359,34 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             return;
         }
 
+        $staged = $execution->archive_streamed === false && ! $execution->local_storage_deleted && $execution->size > 0;
+        $server = $execution->scheduledVolumeBackup?->server();
+        if ($staged && $server && $replicas->whereNotNull('object_path')->isNotEmpty()) {
+            $name = 'volume-upload-'.$execution->uuid;
+            $stop = 'running=$(docker ps -aq --filter '.escapeshellarg('name=^/'.$name.'$').') || exit 1; '
+                .'[ -z "$running" ] || docker rm -f '.escapeshellarg($name).' >/dev/null';
+            instant_remote_process(['sh -c '.escapeshellarg($stop)], $server, timeout: 15, disableMultiplexing: true, maxAttempts: 1);
+        }
+
         $failure = null;
         foreach ($replicas as $replica) {
             try {
                 $path = $execution->archivePathForDeletion($replica);
+                if ($staged && $replica->s3 && $replica->object_path !== null) {
+                    $size = $replica->s3->backupObjectSize($replica->object_path);
+                    if ($size === $execution->size) {
+                        $replica->update(['s3_uploaded' => true, 'message' => null]);
+
+                        continue;
+                    }
+                    if ($size === null) {
+                        $path = null;
+                    }
+                }
                 if ($replica->s3 && $path !== null) {
                     deleteBackupsS3($path, $replica->s3);
                 }
-                $replica->update(['s3_storage_deleted' => true]);
+                $replica->update(['s3_uploaded' => false, 's3_storage_deleted' => true]);
             } catch (Throwable $exception) {
                 $failure ??= $exception;
             }

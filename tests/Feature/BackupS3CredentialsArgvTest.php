@@ -273,13 +273,13 @@ it('passes the S3 keys of a volume backup to mc on stdin, not in a command line'
 /**
  * @param  Collection<int, array{command: string, input: ?string}>  $processes
  */
-function s3ArgvTestAssertCurlUpload(Collection $processes, string $backupLocation, bool $nonRoot): void
+function s3ArgvTestAssertCurlUpload(Collection $processes, string $backupLocation, bool $nonRoot, ?string $objectPath = null): void
 {
     $configProcess = $processes->sole(fn (array $process) => str_contains($process['command'], 'cat > /tmp/s3-transfer.curl'));
     $otherProcesses = $processes->reject(fn (array $process) => $process === $configProcess);
 
     expect($configProcess['input'])->toBe(implode("\n", [
-        'url = "https://8.8.8.8/storage/v1/s3/bucket/'.ltrim($backupLocation, '/').'?X-Amz-Signature=presigned"',
+        'url = "https://8.8.8.8/storage/v1/s3/bucket/'.ltrim($objectPath ?? $backupLocation, '/').'?X-Amz-Signature=presigned"',
         'silent',
         'show-error',
         'upload-file = "'.$backupLocation.'"',
@@ -353,5 +353,5 @@ it('writes a local archive and uploads it with curl when a volume backup endpoin
     expect($execution->status)->toBe('success')
         ->and($execution->s3_uploaded)->toBeTrue()
         ->and($execution->local_storage_deleted)->toBeTrue();
-    s3ArgvTestAssertCurlUpload($processes, $execution->filename, false);
+    s3ArgvTestAssertCurlUpload($processes, $execution->filename, false, $execution->s3Replicas()->sole()->object_path);
 });

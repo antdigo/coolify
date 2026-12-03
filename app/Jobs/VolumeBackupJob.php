@@ -170,8 +170,8 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                         ? 'The full archive is required at this destination before a differential backup can be stored.'
                         : 'This destination does not support direct archive streaming.',
                 ];
-            } elseif ($streamToMultiple || $captureDestinations->count() > 1) {
-                // Storage aliases may address the same bucket, so each copy needs its own key.
+            } elseif ($streamToMultiple || ! $streamToS3) {
+                // Recovery can verify an object only when its key identifies this capture and destination.
                 $replicaPaths[$s3->id] = $backupDirectory.'/'.$uniqueArchiveName.'-'.$s3->id.'.tar.gz';
                 $replica['object_path'] = $replicaPaths[$s3->id];
             }
@@ -307,6 +307,11 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 try {
                     VolumeBackupRecoveryJob::cleanupS3Upload($this->execution);
                     $s3CleanupPending = $this->execution->s3_cleanup_pending;
+                    if ($this->execution->s3_uploaded === true) {
+                        $s3Uploaded = true;
+                        $uploadFailed = false;
+                        $warning = null;
+                    }
                 } catch (Throwable $cleanupException) {
                     $s3CleanupPending = true;
                     VolumeBackupRecoveryJob::dispatch($this->execution);
@@ -354,7 +359,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 $warning = $this->redact('Archive delivery was interrupted. Confirmed copies remain available. '.$exception->getMessage().$recoveryError);
                 $this->execution->update(['status' => 'success', 'message' => $warning]);
                 $failed = false;
-                $team->notify(new BackupSuccess($this->backup, $warning, true));
+                $team->notify(new BackupSuccess($this->backup, $warning));
 
                 return;
             }
@@ -410,7 +415,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             BackupCreated::dispatch($team->id);
         }
 
-        $team->notify(new BackupSuccess($this->backup, $warning, $uploadFailed));
+        $team->notify(new BackupSuccess($this->backup, $warning, $uploadFailed && ! $localStorageDeleted));
         if ($warning === null) {
             $this->notifyIfRecovered($team);
         }
@@ -670,9 +675,10 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             $filename = $execution->filename;
             $localStorageDeleted = $execution->local_storage_deleted;
             $completedLocalArchive = $execution->backup_mode === ScheduledVolumeBackup::MODE_FULL
-                && ! $this->backup->disable_local_backup && ! $localStorageDeleted && filled($filename) && $execution->size > 0;
+                && ! $localStorageDeleted && filled($filename) && $execution->size > 0;
+            $keepLocalArchive = $completedLocalArchive && (! $this->backup->disable_local_backup || $execution->s3_uploaded !== true);
 
-            if ($server && filled($filename) && ! $localStorageDeleted && ! $completedLocalArchive) {
+            if ($server && filled($filename) && ! $localStorageDeleted && ! $keepLocalArchive) {
                 try {
                     deleteBackupsLocally($filename, $server, throwError: true);
                     $localStorageDeleted = true;
@@ -685,8 +691,8 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             }
 
             $successfulArchive = $execution->backup_mode === ScheduledVolumeBackup::MODE_FULL
-                && ! $execution->stop_recovery_pending && ($completedLocalArchive || $execution->hasLiveS3Copies());
-            $uploadFailed = $completedLocalArchive && $this->backup->save_s3 && $execution->s3_uploaded !== true;
+                && ! $execution->stop_recovery_pending && ($keepLocalArchive || $execution->hasLiveS3Copies());
+            $uploadFailed = $keepLocalArchive && $this->backup->save_s3 && $execution->s3_uploaded !== true;
             $execution->update([
                 'status' => ($execution->hasUsablePrimarySnapshot() || $successfulArchive) ? 'success' : 'failed',
                 'message' => $this->redact($failureMessage.$recoveryError),
