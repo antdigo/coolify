@@ -111,7 +111,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         }
 
         try {
-            $failure = self::runRecoverySteps($execution);
+            $failure = self::runRecoverySteps($execution, settleScheduledArchive: true);
         } catch (Throwable $exception) {
             $failure = ['category' => self::CATEGORY_UNKNOWN, 'exception' => $exception];
         }
@@ -123,7 +123,6 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         }
 
         self::recordSuccess($execution);
-        self::finishScheduledArchive($execution);
     }
 
     /**
@@ -142,14 +141,14 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
     /**
      * @return array{category: string, exception: Throwable}|null The first failure, or null when every step succeeded.
      */
-    private static function runRecoverySteps(ScheduledVolumeBackupExecution $execution): ?array
+    private static function runRecoverySteps(ScheduledVolumeBackupExecution $execution, bool $settleScheduledArchive = false): ?array
     {
         $execution->loadMissing('scheduledVolumeBackup.backupable.resource');
         $failure = null;
 
         if ($execution->stop_recovery_pending) {
             try {
-                self::recoverContainers($execution);
+                self::recoverContainers($execution, $settleScheduledArchive);
             } catch (Throwable $exception) {
                 $failure = ['category' => self::categorizeContainerFailure($exception), 'exception' => $exception];
             }
@@ -158,7 +157,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         if ($execution->s3_cleanup_pending) {
             try {
                 if ($execution->archive_streamed !== false || $execution->s3_uploaded !== true) {
-                    self::cleanupS3Upload($execution);
+                    self::cleanupS3Upload($execution, $settleScheduledArchive);
                 }
                 self::finishStagedDelivery($execution);
             } catch (Throwable $exception) {
@@ -170,10 +169,11 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
     }
 
     /** @param  array<string, mixed>  $attributes */
-    private static function finishRecoveryStep(ScheduledVolumeBackupExecution $execution, array $attributes): void
+    private static function finishRecoveryStep(ScheduledVolumeBackupExecution $execution, array $attributes, bool $settleScheduledArchive = false): void
     {
         $execution->fill($attributes);
-        if (! $execution->hasPendingRecovery() && $execution->usesArchiveStreamReceipt() && $execution->hasLiveS3Copies()) {
+        $finishedStream = ! $execution->hasPendingRecovery() && $execution->usesArchiveStreamReceipt();
+        if ($finishedStream && $execution->hasLiveS3Copies()) {
             $warnings = [];
             if ($execution->s3_uploaded !== true) {
                 $warnings[] = 'Some destinations still have no copy of this archive.';
@@ -188,7 +188,15 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             $execution->message = $warnings === [] ? null : implode(' ', $warnings);
         }
 
-        $execution->save();
+        $occurrence = $settleScheduledArchive && $finishedStream ? self::scheduledArchiveOccurrence($execution) : null;
+        if ($occurrence) {
+            $execution->getConnection()->transaction(function () use ($execution, $occurrence): void {
+                $execution->save();
+                self::finishScheduledArchive($execution, $occurrence);
+            });
+        } else {
+            $execution->save();
+        }
     }
 
     private static function stagedRemovalPending(ScheduledVolumeBackupExecution $execution): bool
@@ -225,35 +233,36 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
     private static function recordSuccess(ScheduledVolumeBackupExecution $execution): void
     {
         $execution->update([
-            'recovery_last_attempt_at' => $execution->archive_streamed && $execution->s3_cleanup_pending
+            'recovery_last_attempt_at' => $execution->s3_cleanup_pending && $execution->usesArchiveStreamReceipt()
                 ? $execution->recovery_last_attempt_at : null,
             'recovery_error' => null,
             'recovery_needs_attention' => false,
         ]);
     }
 
-    private static function finishScheduledArchive(ScheduledVolumeBackupExecution $execution): void
+    private static function scheduledArchiveOccurrence(ScheduledVolumeBackupExecution $execution): ?ScheduledJobDelivery
     {
-        $complete = $execution->status === 'success';
-        if ($execution->stop_recovery_pending || ! $execution->usesArchiveStreamReceipt() || (! $complete && $execution->s3_cleanup_pending)) {
-            return;
-        }
-
-        $occurrence = ScheduledJobDelivery::query()->where('uuid', $execution->uuid)
+        return ScheduledJobDelivery::query()->where('uuid', $execution->uuid)
             ->where('job_type', 'volume-backup')->where('resource_id', $execution->scheduled_volume_backup_id)
-            ->whereIn('status', ['claimed', 'failed'])->whereNotNull('claim_token')->first();
-        if (! $occurrence || (! $complete && $occurrence->status === 'failed')) {
-            return;
-        }
+            ->whereIn('status', $execution->status === 'success' ? ['claimed', 'failed'] : ['claimed'])
+            ->whereNotNull('claim_token')->first();
+    }
 
+    private static function finishScheduledArchive(ScheduledVolumeBackupExecution $execution, ScheduledJobDelivery $occurrence): void
+    {
         $delivery = app(ScheduledJobDeliveryService::class);
         $backup = $execution->scheduledVolumeBackup;
-        if ($complete) {
+        if ($execution->status === 'success') {
             $delivery->complete($occurrence->uuid, $occurrence->claim_token);
-            $backup?->team?->notify(new BackupSuccess($backup, $execution->message, $execution->s3_uploaded !== true));
         } else {
             $delivery->fail($occurrence->uuid, $occurrence->claim_token);
-            $backup?->team?->notify(new BackupFailed($backup, $execution->message ?? 'No uploaded archive could be confirmed.'));
+        }
+
+        if ($backup?->team) {
+            $notification = $execution->status === 'success'
+                ? new BackupSuccess($backup, $execution->message, $execution->s3_uploaded !== true)
+                : new BackupFailed($backup, $execution->message ?? 'No uploaded archive could be confirmed.');
+            $execution->getConnection()->afterCommit(fn () => $backup->team->notify($notification));
         }
     }
 
@@ -271,7 +280,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             $enteredNeedsAttention = $needsAttention && ! $current->recovery_needs_attention;
             $current->update([
                 // Streamed archive reconciliation uses this time for the first check after an unacknowledged upload.
-                'recovery_last_attempt_at' => $current->archive_streamed && $current->s3_cleanup_pending
+                'recovery_last_attempt_at' => $current->s3_cleanup_pending && $current->usesArchiveStreamReceipt()
                     ? $current->recovery_last_attempt_at : now(),
                 'recovery_error' => $category,
                 'recovery_needs_attention' => $needsAttention,
@@ -343,7 +352,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         return $exception instanceof RuntimeException ? self::CATEGORY_REMOTE_COMMAND : self::CATEGORY_UNKNOWN;
     }
 
-    private static function recoverContainers(ScheduledVolumeBackupExecution $execution): void
+    private static function recoverContainers(ScheduledVolumeBackupExecution $execution, bool $settleScheduledArchive): void
     {
         $server = $execution->scheduledVolumeBackup?->server();
 
@@ -352,6 +361,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
                 $execution,
                 ['stop_container_ids' => null, 'stop_recovery_pending' => false],
                 self::SKIPPED_CONTAINERS_WARNING,
+                $settleScheduledArchive,
             );
 
             return;
@@ -386,14 +396,14 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         self::finishRecoveryStep($execution, [
             'stop_container_ids' => null,
             'stop_recovery_pending' => false,
-        ]);
+        ], $settleScheduledArchive);
     }
 
     /**
      * Deletes the partial upload from every destination whose copy did not finish uploading. Every destination is
      * tried; the first failure is rethrown afterwards and keeps the cleanup pending.
      */
-    public static function cleanupS3Upload(ScheduledVolumeBackupExecution $execution): void
+    public static function cleanupS3Upload(ScheduledVolumeBackupExecution $execution, bool $settleScheduledArchive = false): void
     {
         $replicas = $execution->s3Replicas()
             ->with('s3')
@@ -402,7 +412,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             ->get();
 
         if ($execution->usesArchiveStreamReceipt()) {
-            self::recoverStreamedArchive($execution, $replicas);
+            self::recoverStreamedArchive($execution, $replicas, $settleScheduledArchive);
 
             return;
         }
@@ -468,7 +478,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         $execution->update(['s3_cleanup_pending' => self::stagedRemovalPending($execution)]);
     }
 
-    private static function recoverStreamedArchive(ScheduledVolumeBackupExecution $execution, Collection $replicas): void
+    private static function recoverStreamedArchive(ScheduledVolumeBackupExecution $execution, Collection $replicas, bool $settleScheduledArchive): void
     {
         $server = $execution->scheduledVolumeBackup?->server();
         if (! $server) {
@@ -543,7 +553,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             return;
         }
 
-        self::finishRecoveryStep($execution, ['s3_cleanup_pending' => false]);
+        self::finishRecoveryStep($execution, ['s3_cleanup_pending' => false], $settleScheduledArchive);
         self::clearStreamState($execution, $server);
     }
 
@@ -585,14 +595,14 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
      *
      * @param  array<string, mixed>  $attributes
      */
-    private static function skipRecovery(ScheduledVolumeBackupExecution $execution, array $attributes, string $reason): void
+    private static function skipRecovery(ScheduledVolumeBackupExecution $execution, array $attributes, string $reason, bool $settleScheduledArchive = false): void
     {
         Log::channel('scheduled-errors')->warning($reason, ['execution_id' => $execution->id]);
 
         self::finishRecoveryStep($execution, [
             ...$attributes,
             'message' => trim(($execution->message ?? '').' '.$reason),
-        ]);
+        ], $settleScheduledArchive);
     }
 
     public static function stateFile(ScheduledVolumeBackupExecution $execution): string

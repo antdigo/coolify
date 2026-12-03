@@ -613,12 +613,12 @@ it('keeps an independently recorded skipped container recovery when delivery lat
         ->and((string) $entry->fresh()->message)->toContain('Container recovery was skipped');
 });
 
-it('closes the missing-receipt grace after ten minutes and keeps a changing-source warning', function () {
+it('closes the missing-receipt grace after ten minutes and keeps a changing-source warning', function (bool $legacyArchive) {
     $this->freezeTime();
     [$backup, $a, $b] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     $b->update(['endpoint' => 'https://8.8.8.8']);
     $entry = $backup->executions()->create([
-        'status' => 'success', 'filename' => '/archive.tar.gz', 'archive_streamed' => true, 'size' => 128,
+        'status' => 'success', 'filename' => '/archive.tar.gz', 'archive_streamed' => $legacyArchive ? null : true, 'size' => 128,
         'local_storage_deleted' => true, 'source_incomplete' => true, 's3_cleanup_pending' => true,
         'message' => 'The source changed while tar was reading the volume.',
     ]);
@@ -636,14 +636,14 @@ it('closes the missing-receipt grace after ten minutes and keeps a changing-sour
     expect($entry->fresh()->s3_cleanup_pending)->toBeFalse()
         ->and($dest->fresh()->s3_storage_deleted)->toBeTrue()
         ->and($entry->fresh()->message)->toContain('The source changed');
-});
+})->with(['streamed flag' => [false], 'older archive' => [true]]);
 
-it('releases a missing object after grace even if an intervening SSH check failed', function () {
+it('releases a missing object after grace even if an intervening SSH check failed', function (bool $legacyArchive) {
     $this->freezeTime();
     [$backup, $a, $b] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     $b->update(['endpoint' => 'https://8.8.8.8']);
     $entry = $backup->executions()->create([
-        'status' => 'success', 'filename' => '/archive.tar.gz', 'archive_streamed' => true, 'size' => 128,
+        'status' => 'success', 'filename' => '/archive.tar.gz', 'archive_streamed' => $legacyArchive ? null : true, 'size' => 128,
         'local_storage_deleted' => true, 'source_incomplete' => true, 's3_cleanup_pending' => true,
         'message' => 'The source changed while tar was reading the volume.',
     ]);
@@ -663,7 +663,7 @@ it('releases a missing object after grace even if an intervening SSH check faile
     expect($entry->fresh()->s3_cleanup_pending)->toBeFalse()
         ->and($dest->fresh()->s3_storage_deleted)->toBeTrue()
         ->and($entry->fresh()->message)->toContain('The source changed');
-});
+})->with(['streamed flag' => [false], 'older archive' => [true]]);
 
 it('shows the source warning after all late copies arrive', function () {
     [$backup, $source, $target] = createMultiDestinationVolumeBackup([
@@ -762,11 +762,19 @@ it('clears the worker error after S3 delivery and a later container restart', fu
     ])->assertSee('Success')->assertDontSee('Worker stopped before the object was visible.');
 })->with(['first check confirms S3' => [true], 'later check confirms S3' => [false]]);
 
-it('reconciles history even when the worker is interrupted as the last recovery flag clears', function () {
+it('reconciles history even when the worker is interrupted as the last recovery flag clears', function (bool $scheduled) {
     [$backup, $source, $target] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $occurrence = null;
+    if ($scheduled) {
+        $occurrence = ScheduledJobDelivery::create([
+            'schedule_key' => "scheduled-volume-backup:{$backup->id}", 'scheduled_for' => now(),
+            'job_type' => 'volume-backup', 'resource_id' => $backup->id, 'status' => 'enqueued',
+        ]);
+        app(ScheduledJobDeliveryService::class)->claim($occurrence->uuid, $occurrence->uuid);
+    }
     $stale = 'Storage upload failed: awaiting confirmation.';
     $entry = $backup->executions()->create([
-        'uuid' => new_public_id(), 'filename' => '/archive.tar.gz', 'archive_streamed' => true, 'size' => 128,
+        'uuid' => $occurrence?->uuid ?? new_public_id(), 'filename' => '/archive.tar.gz', 'archive_streamed' => true, 'size' => 128,
         'status' => 'success', 'local_storage_deleted' => true, 's3_cleanup_pending' => true, 'message' => $stale,
     ]);
     $entry->s3Replicas()->create(['s3_storage_id' => $source->id, 'object_path' => '/source.tar.gz', 's3_uploaded' => true]);
@@ -776,14 +784,18 @@ it('reconciles history even when the worker is interrupted as the last recovery 
     Event::listen('eloquent.updated: '.ScheduledVolumeBackupExecution::class, function ($receipt) use (&$interrupted) {
         if (! $interrupted && $receipt->wasChanged('s3_cleanup_pending') && ! $receipt->s3_cleanup_pending) {
             $interrupted = true;
-            throw new RuntimeException('worker interrupted after updating recovery flags');
+            throw new RuntimeException('worker interrupted after updating recovery flags', 255);
         }
     });
     VolumeBackupRecoveryJob::recoverWithBounds($entry);
     expect($interrupted)->toBeTrue();
     expect($missing->fresh()->s3_uploaded)->toBeTrue()->and($entry->fresh()->s3_uploaded)->toBeTrue();
+    expect($entry->fresh()->hasPendingRecovery())->toBe($scheduled);
     VolumeBackupRecoveryJob::recoverWithBounds($entry);
     expect($entry->fresh()->hasPendingRecovery())->toBeFalse();
+    if ($occurrence) {
+        $this->assertModelMissing($occurrence);
+    }
     $user = User::factory()->create();
     $user->teams()->attach($backup->team, ['role' => 'owner']);
     $this->actingAs($user);
@@ -791,7 +803,7 @@ it('reconciles history even when the worker is interrupted as the last recovery 
     Livewire::test(VolumeBackups::class, [
         'storage' => $backup->backupable, 'resource' => $backup->targetResource(), 'section' => 'executions',
     ])->assertSee('Success')->assertDontSee($stale);
-});
+})->with(['manual run' => [false], 'scheduled run' => [true]]);
 
 it('clears stale status when confirming an older streamed archive with saved object paths', function () {
     [$backup, $source, $target] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
