@@ -130,7 +130,21 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
         $backupDirectory = backup_dir().'/volumes/'.str($team->name)->slug().'-'.$team->id.'/'.$target->uuid;
         $destinations = $this->backup->save_s3 ? $this->backup->selectedS3Storages() : collect();
-        if (($queuedIncremental && ! $this->differentialArchive) || $this->retryExecutionId !== null) {
+        if ($this->retryExecutionId !== null) {
+            $retry = $this->backup->executions()->with(['s3Replicas.s3', 'archiveBase.s3Replicas.s3'])->find($this->retryExecutionId);
+            if ($retry?->canRetryDelivery($destinations->pluck('id')->all())) {
+                $this->execution = $retry;
+                if ($retry->backup_mode === ScheduledVolumeBackup::MODE_FULL) {
+                    $this->retryArchiveDelivery($server, $team, $destinations->pluck('id')->all(), $deadline);
+                } else {
+                    $this->retrySnapshotDelivery($server, $team, time() + ($this->backup->timeout ?? ScheduledVolumeBackup::DEFAULT_TIMEOUT));
+                }
+            }
+
+            return;
+        }
+
+        if ($queuedIncremental && ! $this->differentialArchive) {
             $this->handleIncremental($server, $team, $backupDirectory, $destinations);
 
             return;
@@ -138,7 +152,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
         $period = $this->differentialArchive ? VolumeArchiveBaseline::period($this->backup, $server) : null;
         $directOnly = $this->differentialArchive && $this->backup->disable_local_backup;
-        $eligible = $directOnly ? $destinations->filter($this->supportsS3Streaming(...)) : $destinations;
+        $eligible = $directOnly ? $destinations->filter(fn (S3Storage $storage): bool => $storage->supportsVolumeArchiveStreaming()) : $destinations;
         [$base, $captureDestinations] = $period === null
             ? [null, $destinations]
             : VolumeArchiveBaseline::select($this->backup, $server, $period, $eligible);
@@ -150,7 +164,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         ]);
         // The cURL fallback needs a known file size before it can upload.
         $streamToS3 = $this->backup->disable_local_backup && $captureDestinations->isNotEmpty()
-            && $captureDestinations->every($this->supportsS3Streaming(...));
+            && $captureDestinations->every(fn (S3Storage $storage): bool => $storage->supportsVolumeArchiveStreaming());
         $streamToMultiple = $streamToS3 && ($this->differentialArchive || $captureDestinations->count() > 1);
         $archiveName = str($this->backup->targetType())->lower().'-'.str($this->backup->targetName())->slug().'-'.Carbon::now()->timestamp;
         $uniqueArchiveName = $archiveName.'-'.$this->execution->uuid;
@@ -428,24 +442,90 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         }
     }
 
+    private function retrySnapshotDelivery(Server $server, Team $team, int $deadline): void
+    {
+        $retry = $this->execution;
+        $retry->forceFill(['status' => 'running', 'worker_host' => gethostname()])->save();
+        $warning = $this->deliverIncremental(app(RunIncrementalVolumeBackup::class), $server, $retry, $deadline, $this->backup->resticPassword());
+        $retry->update(['status' => 'success', 'message' => $warning]);
+        BackupCreated::dispatch($team->id);
+        $team->notify(new BackupSuccess($this->backup, $warning, $warning !== null, $retry->snapshot_id));
+    }
+
+    /** @param list<int> $destinationIds */
+    private function retryArchiveDelivery(Server $server, Team $team, array $destinationIds, int $deadline): void
+    {
+        $entry = $this->execution;
+        $errors = [];
+        foreach ($entry->pendingArchiveDeliveries($destinationIds) as $replica) {
+            $target = $replica->s3;
+            try {
+                if ($entry->archive_base_id && (! $entry->archiveBase || ! VolumeArchiveBaseline::storedAt($entry->archiveBase, $target))) {
+                    throw new \RuntimeException('The destination needs the full archive before receiving this differential.');
+                }
+
+                $storedSize = $target->backupObjectSize($replica->object_path);
+                if ($storedSize === null) {
+                    $this->streamSavedArchive($server, $team, $replica, $deadline);
+                } elseif ($storedSize !== $entry->size) {
+                    throw new \RuntimeException('The destination already contains an object with a different size.');
+                }
+
+                $replica->update(['s3_uploaded' => true, 's3_storage_deleted' => false, 'message' => null]);
+            } catch (Throwable $exception) {
+                $error = $this->redact($exception->getMessage());
+                $replica->update(['message' => $error]);
+                $errors[] = $target->name.': '.$error;
+            }
+        }
+
+        $entry->refreshS3Summary();
+        $warning = $errors === [] ? null : 'Storage upload failed: '.implode(' ', $errors);
+        if ($warning === null && $entry->s3_uploaded !== true) {
+            $warning = 'Some destinations still have no copy of this archive.';
+        }
+        $entry->update(['message' => $warning]);
+        BackupCreated::dispatch($team->id);
+        $team->notify(new BackupSuccess($this->backup, $warning, $entry->s3_uploaded !== true));
+    }
+
+    private function streamSavedArchive(Server $server, Team $team, VolumeBackupS3Replica $replica, int $deadline): void
+    {
+        $source = $this->execution->storedStreamedArchiveCopies()->first(function (VolumeBackupS3Replica $candidate) use ($team): bool {
+            return $candidate->s3->team_id === $team->id && VolumeArchiveBaseline::storedAt($this->execution, $candidate->s3);
+        });
+        if (! $source) {
+            throw new \RuntimeException('No confirmed copy of the archive can be read.');
+        }
+
+        $name = 'volume-backup-'.$this->execution->uuid;
+        $image = coolifyHelperImage().':'.getHelperVersion();
+        try {
+            $this->startStreamHelper('', null, $name, $image, $server, expiresIn: max(1, $deadline - time() + 10));
+            $resolve = $source->s3->minioClientResolveOptions($server, $image);
+            $env = $source->s3->minioClientEnvOptions();
+            $this->setMinioClientAlias($server, $name, $source->s3, $resolve, 'archive-source', $env, min(15, max(1, $deadline - time() - 5)));
+            $object = escapeshellarg('archive-source/'.$source->s3->bucket.$source->object_path);
+            $capture = 'MC_REGION='.escapeshellarg($source->s3->region ?: 'us-east-1').' mc cat'.$resolve.($source->s3->skip_tls_verification ? ' --insecure ' : ' ').$object;
+            $command = $this->streamToMultipleS3Command(collect([$replica->s3]), $capture,
+                [$replica->s3_storage_id => $replica->object_path], $name, $image, $server, $deadline, expectedSize: $this->execution->size);
+            $remaining = $deadline - time() - 5;
+            if ($remaining < 1) {
+                throw new \RuntimeException('The volume backup reached its time limit.', 124);
+            }
+            $output = instant_remote_process([$command], $server, timeout: $remaining, disableMultiplexing: true, maxAttempts: 1);
+            if ((BackupArchiveStream::results((string) $output)[$replica->s3_storage_id] ?? null) !== $this->execution->size) {
+                throw new \RuntimeException('Archive stream did not complete.');
+            }
+        } finally {
+            instant_remote_process(['docker rm -f '.escapeshellarg($name).' >/dev/null 2>&1 || true'], $server, throwError: false, disableMultiplexing: true);
+        }
+    }
+
     private function handleIncremental(Server $server, Team $team, string $backupDirectory, Collection $destinations): void
     {
         $deadline = time() + ($this->backup->timeout ?? ScheduledVolumeBackup::DEFAULT_TIMEOUT);
         $runner = app(RunIncrementalVolumeBackup::class);
-
-        if ($this->retryExecutionId !== null) {
-            $retry = $this->backup->executions()->with('s3Replicas.s3')->find($this->retryExecutionId);
-            if ($retry?->canRetryDelivery()) {
-                $this->execution = $retry;
-                $retry->forceFill(['status' => 'running', 'worker_host' => gethostname()])->save();
-                $warning = $this->deliverIncremental($runner, $server, $retry, $deadline, $this->backup->resticPassword());
-                $retry->update(['status' => 'success', 'message' => $warning]);
-                BackupCreated::dispatch($team->id);
-                $team->notify(new BackupSuccess($this->backup, $warning, $warning !== null, $retry->snapshot_id));
-            }
-
-            return;
-        }
 
         $local = ! $this->backup->save_s3 || ! $this->backup->disable_local_backup;
         $primary = $local ? null : $destinations->first();
@@ -752,11 +832,6 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         instant_remote_process($commands, $server, timeout: 10, disableMultiplexing: true, maxAttempts: 1);
     }
 
-    private function supportsS3Streaming(S3Storage $storage): bool
-    {
-        return $storage->isS3() && ! $storage->usesCurlTransfer();
-    }
-
     private function archiveStateSetup(string $directory): string
     {
         // The parent blocks other host users; only the execution directory is mounted for a remapped Docker UID.
@@ -938,7 +1013,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
     /**
      * Mounts the backup source read-only for a streaming capture.
      */
-    private function startStreamHelper(string $verifySourceCommand, string $source, string $containerName, string $image, Server $server, string $environment = '', ?int $expiresIn = null, ?string $stateDirectory = null): void
+    private function startStreamHelper(string $verifySourceCommand, ?string $source, string $containerName, string $image, Server $server, string $environment = '', ?int $expiresIn = null, ?string $stateDirectory = null): void
     {
         instant_remote_process(array_filter([
             $verifySourceCommand,
@@ -946,7 +1021,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             'docker rm -f '.escapeshellarg($containerName).' >/dev/null 2>&1 || true',
             'docker run -d --rm --name '.escapeshellarg($containerName)
                 .' '.$environment
-                .' -v '.escapeshellarg($source.':/volume:ro')
+                .($source === null ? '' : ' -v '.escapeshellarg($source.':/volume:ro'))
                 .($stateDirectory === null ? '' : ' '.$this->archiveStateMount($server, $stateDirectory))
                 .($expiresIn === null ? '' : ' --entrypoint sleep')
                 .' '.escapeshellarg($image).($expiresIn === null ? '' : ' '.$expiresIn).' >/dev/null',
@@ -980,7 +1055,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         );
     }
 
-    private function streamToMultipleS3Command(Collection $destinations, string $archive, array $locations, string $container, string $image, Server $server, int $deadline, ?string $state = null): string
+    private function streamToMultipleS3Command(Collection $destinations, string $archive, array $locations, string $container, string $image, Server $server, int $deadline, ?string $state = null, ?int $expectedSize = null): string
     {
         $uploads = [];
         foreach ($destinations as $storage) {
@@ -1023,7 +1098,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             throw new \RuntimeException('None of the selected S3 storages could be reached.');
         }
 
-        return 'docker exec '.escapeshellarg($container).' '.BackupArchiveStream::command($archive, $uploads, $state);
+        return 'docker exec '.escapeshellarg($container).' '.BackupArchiveStream::command($archive, $uploads, $state, expectedSize: $expectedSize);
     }
 
     /** @return list<string> */

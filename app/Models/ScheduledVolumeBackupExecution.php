@@ -164,7 +164,34 @@ class ScheduledVolumeBackupExecution extends BaseModel
     /** @param list<int>|null $currentDestinationIds */
     public function canRetryDelivery(?array $currentDestinationIds = null): bool
     {
-        return in_array($this->status, ['success', 'failed'], true) && $this->hasUsablePrimarySnapshot() && $this->hasPendingDeliveries($currentDestinationIds);
+        if ($this->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
+            return in_array($this->status, ['success', 'failed'], true) && $this->hasUsablePrimarySnapshot() && $this->hasPendingDeliveries($currentDestinationIds);
+        }
+
+        return $this->status === 'success' && $this->archive_streamed && $this->size > 0
+            && ! $this->source_incomplete && ! $this->hasPendingRecovery()
+            && $this->storedStreamedArchiveCopies()->isNotEmpty()
+            && $this->pendingArchiveDeliveries($currentDestinationIds)->isNotEmpty();
+    }
+
+    /** @return Collection<int, VolumeBackupS3Replica> */
+    public function storedStreamedArchiveCopies(): Collection
+    {
+        return $this->s3Replicas->where('s3_uploaded', true)->where('s3_storage_deleted', false)
+            ->filter(fn (VolumeBackupS3Replica $replica): bool => filled($replica->object_path)
+                && $replica->s3?->supportsVolumeArchiveStreaming());
+    }
+
+    /** @param list<int>|null $currentDestinationIds
+     * @return Collection<int, VolumeBackupS3Replica>
+     */
+    public function pendingArchiveDeliveries(?array $currentDestinationIds = null): Collection
+    {
+        $currentDestinationIds ??= $this->scheduledVolumeBackup?->snapshotDestinationIds() ?? [];
+
+        return $this->s3Replicas->whereInStrict('s3_storage_id', $currentDestinationIds)
+            ->filter(fn (VolumeBackupS3Replica $replica): bool => $replica->s3_uploaded !== true
+                && filled($replica->object_path) && $replica->s3?->supportsVolumeArchiveStreaming());
     }
 
     /** @param list<int>|null $currentDestinationIds */

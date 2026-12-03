@@ -126,10 +126,10 @@ class BackupExecutions extends Component
         $row = $this->executionQuery($executionUuid)->first();
         abort_unless($row?->type === 'storage', 404);
         $execution = ScheduledVolumeBackupExecution::query()
-            ->with(['scheduledVolumeBackup', 's3Replicas'])
+            ->with(['scheduledVolumeBackup', 's3Replicas.s3'])
             ->findOrFail($row->id);
         if (! $execution->canRetryDelivery()) {
-            $this->dispatch('error', 'No failed snapshot deliveries can be retried for this backup execution.');
+            $this->dispatch('error', 'No failed deliveries can be retried for this backup execution.');
 
             return;
         }
@@ -142,7 +142,7 @@ class BackupExecutions extends Component
             'backup_uuid' => $execution->scheduledVolumeBackup->uuid,
             'execution_uuid' => $execution->uuid,
         ]);
-        $this->dispatch('success', 'Snapshot delivery retry queued.');
+        $this->dispatch('success', 'Backup delivery retry queued.');
     }
 
     public function closeExecutionModal(): void
@@ -226,7 +226,7 @@ class BackupExecutions extends Component
             ->whereIn('id', $rows->where('type', 'storage')->pluck('id'))
             ->get()->keyBy('id');
 
-        $destinationIds = $volumeExecutions->where('backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL)
+        $destinationIds = $volumeExecutions->filter(fn ($execution) => $execution->archive_streamed || $execution->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL)
             ->loadMissing(['scheduledVolumeBackup.s3Storages:id', 'scheduledVolumeBackup.s3:id'])
             ->pluck('scheduledVolumeBackup', 'scheduled_volume_backup_id')
             ->map(fn (ScheduledVolumeBackup $backup) => $backup->snapshotDestinationIds());
@@ -253,7 +253,7 @@ class BackupExecutions extends Component
                 'status' => $execution->status,
                 'status_label' => $isDatabase ? str($execution->status)->headline()->toString() : $execution->statusLabel(),
                 'incremental' => $incremental,
-                'can_retry_delivery' => $incremental && $execution->canRetryDelivery($destinationIds[$schedule->id]),
+                'can_retry_delivery' => ! $isDatabase && $execution->canRetryDelivery($destinationIds[$schedule->id] ?? []),
                 'snapshot_id' => $incremental ? $execution->snapshot_id : null,
                 'repository_path' => $incremental ? $execution->repository_path : null,
                 'local_snapshot' => $incremental && $execution->local_repository,

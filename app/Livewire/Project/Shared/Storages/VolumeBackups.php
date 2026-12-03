@@ -408,9 +408,9 @@ class VolumeBackups extends Component
     {
         $this->authorize('manageBackups', $this->resource);
 
-        $execution = $this->backup?->executions()->with('s3Replicas')->find($executionId);
+        $execution = $this->backup?->executions()->with('s3Replicas.s3')->find($executionId);
         if (! $execution?->canRetryDelivery()) {
-            $this->dispatch('error', 'No failed snapshot deliveries can be retried for this backup execution.');
+            $this->dispatch('error', 'No failed deliveries can be retried for this backup execution.');
 
             return;
         }
@@ -420,7 +420,7 @@ class VolumeBackups extends Component
             ...$this->auditContext($this->backup->uuid),
             'execution_uuid' => $execution->uuid,
         ]);
-        $this->dispatch('success', 'Snapshot delivery retry queued.');
+        $this->dispatch('success', 'Backup delivery retry queued.');
     }
 
     public function downloadBackup(int $executionId): void

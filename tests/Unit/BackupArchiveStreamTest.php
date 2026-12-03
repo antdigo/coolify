@@ -35,6 +35,22 @@ it('does not let uploads commit when the archive producer fails after writing da
     }
 });
 
+it('blocks commit if the source archive does not match the recorded size', function () {
+    $location = tempnam(sys_get_temp_dir(), 'archive-commit-');
+    unlink($location);
+    $upload = 'cat >/dev/null; touch '.escapeshellarg($location);
+
+    try {
+        $command = BackupArchiveStream::command('printf archive', [11 => $upload], expectedSize: 8);
+        $process = Process::fromShellCommandline($command, timeout: 10);
+        expect($process->run())->not->toBe(0)->and(file_exists($location))->toBeFalse();
+    } finally {
+        if (file_exists($location)) {
+            unlink($location);
+        }
+    }
+});
+
 it('does not count a recipient which acknowledges only a prefix', function () {
     $command = BackupArchiveStream::command('printf archive', [11 => 'head -c 2 | wc -c', 22 => 'wc -c']);
     $result = Process::fromShellCommandline($command, timeout: 10)->mustRun();

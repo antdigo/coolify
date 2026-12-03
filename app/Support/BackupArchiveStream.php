@@ -5,7 +5,7 @@ namespace App\Support;
 final class BackupArchiveStream
 {
     /** @param array<int, string> $uploads Commands consuming the archive on stdin and reporting stored bytes on stdout. */
-    public static function command(string $capture, array $uploads, ?string $state = null, int $writeTimeout = 30, int $commitTimeout = 120): string
+    public static function command(string $capture, array $uploads, ?string $state = null, int $writeTimeout = 30, int $commitTimeout = 120, ?int $expectedSize = null): string
     {
         $script = <<<'BASH'
             set -eo pipefail
@@ -19,7 +19,8 @@ final class BackupArchiveStream
             state=$2
             write_timeout=$3
             commit_timeout=$4
-            shift 4
+            expected_size=$5
+            shift 5
             ids=()
             pipes=()
             workers=()
@@ -134,6 +135,7 @@ final class BackupArchiveStream
             size=$(sh -c "$capture" | relay_archive)
             size=${size//[[:space:]]/}
             [ "$size" -gt 0 ]
+            [ -z "$expected_size" ] || [ "$size" = "$expected_size" ]
             if [ -n "$state" ]; then
                 printf 'size=%s\ncaptured_at=%s\n' "$size" "$(date +%s)" >"$state.pending"
                 mv -f "$state.pending" "$state"
@@ -177,7 +179,7 @@ final class BackupArchiveStream
             done
             BASH;
 
-        $arguments = [escapeshellarg($capture), escapeshellarg($state ?? ''), (string) max(1, $writeTimeout), (string) max(1, $commitTimeout)];
+        $arguments = [escapeshellarg($capture), escapeshellarg($state ?? ''), (string) max(1, $writeTimeout), (string) max(1, $commitTimeout), escapeshellarg((string) $expectedSize)];
         foreach ($uploads as $id => $command) {
             $arguments[] = (string) (int) $id;
             $arguments[] = escapeshellarg($command);

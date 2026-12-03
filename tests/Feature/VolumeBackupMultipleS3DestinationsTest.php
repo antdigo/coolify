@@ -160,6 +160,78 @@ it('streams one full archive directly to all eligible destinations when local co
         ->and($execution->s3Replicas()->where('s3_uploaded', true)->count())->toBe(2);
 });
 
+it('retries delivery of the saved archive without mounting its source or replacing a confirmed object', function (bool $alreadyStored) {
+    [$backup, $source, $target] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $source->update(['endpoint' => 'https://8.8.8.8']);
+    $target->update(['endpoint' => 'https://8.8.8.8']);
+    $entry = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/base.tar.gz', 'archive_period' => 'weekly-test',
+        'archive_streamed' => true, 'local_storage_deleted' => true, 'size' => 128, 's3_uploaded' => false,
+    ]);
+    $from = 'data/coolify/backups/base-source.tar.gz';
+    $to = 'data/coolify/backups/base-target.tar.gz';
+    $entry->s3Replicas()->create(['s3_storage_id' => $source->id, 'object_path' => '/'.$from, 's3_uploaded' => true]);
+    $missing = $entry->s3Replicas()->create([
+        's3_storage_id' => $target->id, 'object_path' => '/'.$to, 's3_uploaded' => false, 's3_storage_deleted' => true,
+    ]);
+    $disk = fakeMultiDestinationS3Disks();
+    $client = fakeMultiDestinationS3Client();
+    $disk->shouldReceive('getClient')->andReturn($client);
+    $client->shouldReceive('listObjectsV2')->once()
+        ->with(['Bucket' => $target->bucket, 'Prefix' => $to, 'MaxKeys' => 1])
+        ->andReturn(new Result($alreadyStored ? ['Contents' => [['Key' => $to, 'Size' => 128]]] : []));
+    $client->shouldReceive('listObjectsV2')->times($alreadyStored ? 0 : 1)
+        ->with(['Bucket' => $source->bucket, 'Prefix' => $from, 'MaxKeys' => 1])
+        ->andReturn(new Result(['Contents' => [['Key' => $from, 'Size' => 128]]]));
+    fakeRemoteProcesses([
+        '*relay_archive*' => "size=128\n{$target->id}=128",
+        '*' => '',
+    ]);
+
+    expect($entry->canRetryDelivery())->toBeTrue();
+    (new VolumeBackupJob($backup, retryExecutionId: $entry->id))->handle();
+
+    expect($backup->executions()->count())->toBe(1)
+        ->and($entry->refresh()->canRetryDelivery())->toBeFalse()
+        ->and($entry->s3_uploaded)->toBeTrue()
+        ->and($missing->refresh()->s3_uploaded)->toBeTrue()
+        ->and($missing->s3_storage_deleted)->toBeFalse();
+    Process::assertNotRan(fn ($process) => str_contains(remoteProcessScript($process), ':/volume:ro')
+        || str_contains(remoteProcessScript($process), 'tar -I'));
+    if ($alreadyStored) {
+        Process::assertNothingRan();
+    } else {
+        Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'mc cat')
+            && str_contains(remoteProcessScript($process), $source->bucket.'/'.$from)
+            && str_contains(remoteProcessScript($process), $target->bucket.'/'.$to));
+    }
+})->with(['missed upload' => [false], 'object committed before the previous worker stopped' => [true]]);
+
+it('waits for the full archive in a destination before retrying its differential', function () {
+    [$backup, $source, $target] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $base = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/base.tar.gz', 'archive_period' => 'weekly-test',
+        'archive_streamed' => true, 'local_storage_deleted' => true, 'size' => 128, 's3_uploaded' => false,
+    ]);
+    $entry = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/delta.tar.gz', 'archive_period' => 'weekly-test',
+        'archive_base_id' => $base->id, 'archive_streamed' => true, 'local_storage_deleted' => true, 'size' => 64, 's3_uploaded' => false,
+    ]);
+    $entry->s3Replicas()->create([
+        's3_storage_id' => $source->id, 'object_path' => '/data/coolify/backups/delta-source.tar.gz', 's3_uploaded' => true,
+    ]);
+    $missing = $entry->s3Replicas()->create([
+        's3_storage_id' => $target->id, 'object_path' => '/data/coolify/backups/delta-target.tar.gz', 's3_uploaded' => false,
+    ]);
+    fakeRemoteProcesses([]);
+
+    (new VolumeBackupJob($backup, retryExecutionId: $entry->id))->handle();
+
+    Process::assertNothingRan();
+    expect($entry->refresh()->canRetryDelivery())->toBeTrue()
+        ->and($missing->refresh()->message)->toContain('needs the full archive');
+});
+
 it('sends a checksum even when a streaming key cannot read the bucket lock configuration', function () {
     [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     $disk = fakeMultiDestinationS3Disks();

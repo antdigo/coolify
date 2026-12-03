@@ -61,21 +61,24 @@ final class VolumeArchiveBaseline
             return [null, $destinations];
         }
 
-        $copies = $base->s3Replicas->where('s3_uploaded', true)->where('s3_storage_deleted', false)->keyBy('s3_storage_id');
-        $available = $destinations->filter(function (S3Storage $storage) use ($base, $copies): bool {
-            $copy = $copies->get($storage->id);
-            if (! $copy || ! $copy->s3) {
-                return false;
-            }
-
-            try {
-                return $storage->backupObjectSize($copy->object_path ?? $base->filename) === $base->size;
-            } catch (Throwable) {
-                return false;
-            }
-        });
+        $available = $destinations->filter(fn (S3Storage $storage): bool => self::storedAt($base, $storage));
 
         return $state === 'local' || $available->isNotEmpty() ? [$base, $available] : [null, $destinations];
+    }
+
+    public static function storedAt(ScheduledVolumeBackupExecution $base, S3Storage $storage): bool
+    {
+        $copy = $base->s3Replicas->where('s3_uploaded', true)->where('s3_storage_deleted', false)
+            ->firstWhere('s3_storage_id', $storage->id);
+        if (! $copy || ! $copy->s3) {
+            return false;
+        }
+
+        try {
+            return $storage->backupObjectSize($copy->object_path ?? $base->filename) === $base->size;
+        } catch (Throwable) {
+            return false;
+        }
     }
 
     public static function file(ScheduledVolumeBackupExecution $execution): string

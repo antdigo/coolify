@@ -720,6 +720,11 @@ class S3Storage extends BaseModel
         };
     }
 
+    public function supportsVolumeArchiveStreaming(): bool
+    {
+        return $this->isS3() && ! $this->usesCurlTransfer();
+    }
+
     public function backupObjectSize(string $path): ?int
     {
         $disk = $this->filesystem();

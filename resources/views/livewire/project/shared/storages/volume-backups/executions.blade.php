@@ -220,7 +220,7 @@
                                         </x-slot:trigger>
                                     </x-modal-confirmation>
                                 @endif
-                                @if ($incremental && $execution->canRetryDelivery($currentDestinationIds))
+                                @if ($execution->canRetryDelivery($currentDestinationIds))
                                     @can('manageBackups', $resource)
                                         <x-forms.button type="button" wire:click="retryDelivery({{ $execution->id }})"
                                             wire:loading.attr="disabled" wire:target="retryDelivery({{ $execution->id }})">Retry delivery</x-forms.button>

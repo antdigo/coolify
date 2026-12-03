@@ -46,14 +46,6 @@
                             @endforeach
                         </div>
                     @endif
-                    @if ($selectedExecution['can_retry_delivery'])
-                        @can('manageBackups', $service)
-                            <div>
-                                <x-forms.button type="button" wire:click="retryDelivery('{{ $selectedExecution['uuid'] }}')"
-                                    wire:loading.attr="disabled" wire:target="retryDelivery">Retry delivery</x-forms.button>
-                            </div>
-                        @endcan
-                    @endif
                 @elseif ($selectedExecution['filename'])
                     <div>
                         <p class="text-xs text-neutral-500 dark:text-fg-dim">Backup path</p>
@@ -62,6 +54,14 @@
                             <x-copy-button :value="$selectedExecution['filename']" label="Copy backup path" />
                         </div>
                     </div>
+                @endif
+                @if ($selectedExecution['can_retry_delivery'])
+                    @can('manageBackups', $service)
+                        <div>
+                            <x-forms.button type="button" wire:click="retryDelivery('{{ $selectedExecution['uuid'] }}')"
+                                wire:loading.attr="disabled" wire:target="retryDelivery">Retry delivery</x-forms.button>
+                        </div>
+                    @endcan
                 @endif
                 @if ($selectedExecution['requires_archive_base'])
                     <div class="text-sm">
