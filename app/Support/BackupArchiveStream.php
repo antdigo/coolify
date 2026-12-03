@@ -5,14 +5,15 @@ namespace App\Support;
 final class BackupArchiveStream
 {
     /** @param array<int, string> $uploads Commands consuming the archive on stdin and reporting stored bytes on stdout. */
-    public static function command(string $capture, array $uploads): string
+    public static function command(string $capture, array $uploads, ?string $state = null): string
     {
         $script = <<<'BASH'
             set -eo pipefail
             umask 077
             work=$(mktemp -d)
             capture=$1
-            shift
+            state=$2
+            shift 2
             ids=()
             pipes=()
             workers=()
@@ -62,6 +63,10 @@ final class BackupArchiveStream
             size=$(sh -c "$capture" | tee "${pipes[@]}" | wc -c)
             size=${size//[[:space:]]/}
             [ "$size" -gt 0 ]
+            if [ -n "$state" ]; then
+                printf 'size=%s\n' "$size" >"$state.pending"
+                mv -f "$state.pending" "$state"
+            fi
             for pid in "${keepers[@]}"; do
                 printf '\n' >&3
             done
@@ -76,6 +81,9 @@ final class BackupArchiveStream
                     read -r stored <"$work/$id.bytes" || stored=
                     if [ "$stored" = "$size" ]; then
                         receipts+=("$id=$size")
+                        if [ -n "$state" ]; then
+                            printf '%s=%s\n' "$id" "$size" >>"$state"
+                        fi
                     fi
                 fi
             done
@@ -87,12 +95,24 @@ final class BackupArchiveStream
             done
             BASH;
 
-        $arguments = [escapeshellarg($capture)];
+        $arguments = [escapeshellarg($capture), escapeshellarg($state ?? '')];
         foreach ($uploads as $id => $command) {
             $arguments[] = (string) (int) $id;
             $arguments[] = escapeshellarg($command);
         }
 
         return 'bash -c '.escapeshellarg($script).' bash '.implode(' ', $arguments);
+    }
+
+    /** @return array<int|string, int> */
+    public static function results(string $output): array
+    {
+        preg_match_all('/^(size|[0-9]+)=([0-9]+)$/m', $output, $matches, PREG_SET_ORDER);
+        $results = [];
+        foreach ($matches as [, $key, $bytes]) {
+            $results[$key] = (int) $bytes;
+        }
+
+        return $results;
     }
 }

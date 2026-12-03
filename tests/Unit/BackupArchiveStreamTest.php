@@ -41,3 +41,21 @@ it('does not count a recipient which acknowledges only a prefix', function () {
 
     expect($result->getOutput())->toBe("size=7\n22=7\n");
 });
+
+it('persists producer size before the recipient can finish and then records the verified bytes', function () {
+    $directory = sys_get_temp_dir().'/coolify-stream-test-'.bin2hex(random_bytes(6));
+    mkdir($directory);
+    $receipt = $directory.'/result';
+    $upload = 'bytes=$(wc -c); test "$(cat '.escapeshellarg($receipt).')" = size=7 || exit 1; printf "%s\n" "$bytes"';
+
+    try {
+        $command = BackupArchiveStream::command('printf archive', [11 => $upload], $receipt);
+        Process::fromShellCommandline($command, timeout: 10)->mustRun();
+        expect(file_get_contents($receipt))->toBe("size=7\n11=7\n");
+    } finally {
+        foreach (glob($directory.'/*') as $file) {
+            unlink($file);
+        }
+        rmdir($directory);
+    }
+});

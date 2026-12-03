@@ -8,6 +8,10 @@ return new class extends Migration
 {
     public function up(): void
     {
+        if (Schema::hasColumn('volume_backup_s3_replicas', 'object_path')) {
+            return;
+        }
+
         Schema::table('volume_backup_s3_replicas', function (Blueprint $table) {
             $table->text('object_path')->nullable();
         });

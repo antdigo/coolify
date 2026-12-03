@@ -22,6 +22,9 @@ use App\Notifications\Channels\DiscordChannel;
 use App\Notifications\Dto\DiscordMessage;
 use App\Notifications\VolumeBackup\BackupSuccess;
 use App\Services\HorizonNodeDrainer;
+use Aws\Result;
+use Aws\S3\S3Client;
+use Illuminate\Filesystem\AwsS3V3Adapter;
 use Illuminate\Filesystem\FilesystemAdapter;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Bus;
@@ -179,11 +182,60 @@ it('uses independent object keys for two storage records pointing at the same bu
         ->and($failed->object_path)->toBeString();
     Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), $live->object_path)
         && str_contains(remoteProcessScript($process), $failed->object_path));
-    $disk->shouldHaveReceived('delete')->with([$failed->object_path])->once();
+    $disk->shouldNotHaveReceived('delete');
 
     $disk->shouldReceive('temporaryUrl')->once()->withArgs(fn (string $path) => $path === $live->object_path)
         ->andReturn('https://s3.amazonaws.com/healthy-copy');
     expect($execution->s3Download($backup->team_id, $first->id)?->getTargetUrl())->toBe('https://s3.amazonaws.com/healthy-copy');
+});
+
+it('can reapply the object path migration after retaining stored paths on rollback', function () {
+    [$backup, $first] = createMultiDestinationVolumeBackup();
+    $execution = $backup->executions()->create();
+    $replica = $execution->s3Replicas()->create([
+        's3_storage_id' => $first->id,
+        'object_path' => '/data/coolify/backups/kept.tar.gz',
+    ]);
+    $migration = require database_path('migrations/2026_12_03_120000_add_object_path_to_volume_backup_s3_replicas.php');
+    $migration->down();
+    $migration->up();
+
+    expect($replica->fresh()->object_path)->toBe('/data/coolify/backups/kept.tar.gz');
+});
+
+it('recovers a streamed object committed before the worker saved its database receipt', function () {
+    [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $execution = $backup->executions()->create([
+        'filename' => '/data/coolify/backups/recover.tar.gz',
+        'local_storage_deleted' => true,
+        's3_cleanup_pending' => true,
+        'status' => 'running',
+    ]);
+    $live = $execution->s3Replicas()->create(['s3_storage_id' => $first->id, 'object_path' => '/data/coolify/backups/recover-1.tar.gz']);
+    $missing = $execution->s3Replicas()->create(['s3_storage_id' => $second->id, 'object_path' => '/data/coolify/backups/recover-2.tar.gz']);
+    fakeRemoteProcesses(['*cat */result*' => 'size=128', '*' => '']);
+    $sshDisk = Storage::fake('ssh-keys');
+    Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
+    foreach ([$live, $missing] as $copy) {
+        $client = Mockery::mock(S3Client::class);
+        $key = ltrim($copy->object_path, '/');
+        $client->shouldReceive('listObjectsV2')->once()
+            ->with(['Bucket' => $copy->s3->bucket, 'Prefix' => $key, 'MaxKeys' => 1])
+            ->andReturn(new Result($copy === $live ? ['Contents' => [['Key' => $key, 'Size' => 128]]] : []));
+        $disk = Mockery::mock(AwsS3V3Adapter::class);
+        $disk->shouldReceive('getClient')->once()->andReturn($client);
+        $disk->shouldNotReceive('delete');
+        Storage::shouldReceive('build')->once()->withArgs(fn (array $config) => $config['bucket'] === $copy->s3->bucket)->andReturn($disk);
+    }
+
+    VolumeBackupRecoveryJob::recover($execution);
+
+    expect($live->refresh()->s3_uploaded)->toBeTrue()
+        ->and($missing->refresh()->s3_storage_deleted)->toBeTrue()
+        ->and($execution->refresh()->status)->toBe('success')
+        ->and($execution->filename)->toBe('/data/coolify/backups/recover.tar.gz')
+        ->and($execution->size)->toBe(128)
+        ->and($execution->s3_cleanup_pending)->toBeFalse();
 });
 
 it('records a failed execution when no direct recipient completes the archive', function () {
@@ -370,11 +422,12 @@ it('applies S3 retention to each destination separately', function () {
     };
     $oldest = $createExecution('oldest', 3, [$first->id]);
     $older = $createExecution('older', 2, [$first->id, $second->id]);
+    $older->s3Replicas()->where('s3_storage_id', $first->id)->update(['object_path' => '/data/coolify/backups/volumes/test/older-copy.tar.gz']);
     $latest = $createExecution('latest', 1, [$first->id]);
     $disk = Mockery::mock();
     $disk->shouldReceive('delete')
         ->once()
-        ->with(['/data/coolify/backups/volumes/test/older.tar.gz', '/data/coolify/backups/volumes/test/oldest.tar.gz'])
+        ->with(['/data/coolify/backups/volumes/test/older-copy.tar.gz', '/data/coolify/backups/volumes/test/oldest.tar.gz'])
         ->andReturnTrue();
     Storage::shouldReceive('build')
         ->once()

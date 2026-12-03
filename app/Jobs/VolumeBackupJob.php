@@ -171,8 +171,10 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 if ($streamToS3) {
                     $this->execution->update(['local_storage_deleted' => true]);
                     if ($streamToMultiple) {
-                        $this->startStreamHelper($verifySourceCommand, $source, $containerName, $image, $server, expiresIn: max(1, $deadline - time() + 10));
-                        $archiveCommand = $this->streamToMultipleS3Command($destinations, $archiveScript, $streamPaths, $containerName, $image, $server, $deadline);
+                        $streamState = VolumeBackupRecoveryJob::streamStateDirectory($this->execution);
+                        $this->startStreamHelper($verifySourceCommand, $source, $containerName, $image, $server,
+                            expiresIn: max(1, $deadline - time() + 10), stateDirectory: $streamState);
+                        $archiveCommand = $this->streamToMultipleS3Command($destinations, $archiveScript, $streamPaths, $containerName, $image, $server, $deadline, '/archive-state/result');
                     } else {
                         $streamS3 = $destinations->first();
                         $streamS3->testConnection(shouldSave: true);
@@ -219,7 +221,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 'stop_recovery_pending' => false,
             ]);
 
-            $streamResults = $streamToMultiple ? $this->readStreamResults((string) $archiveOutput) : [];
+            $streamResults = $streamToMultiple ? BackupArchiveStream::results((string) $archiveOutput) : [];
             $size = $streamToS3
                 ? ($streamToMultiple ? ($streamResults['size'] ?? 0) : (int) str($archiveOutput)->trim()->afterLast("\n")->toString())
                 : (int) instant_remote_process(
@@ -290,6 +292,10 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 'local_storage_deleted' => $localStorageDeleted,
             ]);
 
+            if ($streamToMultiple && ! $uploadFailed) {
+                VolumeBackupRecoveryJob::clearStreamState($this->execution, $server);
+            }
+
             try {
                 $hasSnapshots = $this->backup->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL)->exists();
                 // Allow the restic helper to exit and the job to record completion before its queue timeout.
@@ -304,6 +310,15 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         } catch (Throwable $exception) {
             $failed = true;
             $recoveryError = $this->recoverIncompleteBackup($this->execution);
+            if ($streamToMultiple && $this->execution->hasLiveS3Copies()) {
+                $warning = $this->redact('Archive delivery was interrupted. Confirmed copies remain available. '.$exception->getMessage().$recoveryError);
+                $this->execution->update(['status' => 'success', 'message' => $warning]);
+                $failed = false;
+                $team->notify(new BackupSuccess($this->backup, $warning, true));
+
+                return;
+            }
+
             $archiveDeleted = $streamToS3;
 
             if ($streamToS3) {
@@ -581,15 +596,16 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
         if ($execution) {
             $recoveryError = $this->recoverIncompleteBackup($execution);
+            $execution->refresh();
             $server = $this->backup->server();
             $filename = $execution->filename;
             $localStorageDeleted = $execution->local_storage_deleted;
 
-            if ($server && filled($filename)) {
+            if ($server && filled($filename) && ! $localStorageDeleted) {
                 try {
                     deleteBackupsLocally($filename, $server, throwError: true);
                     $localStorageDeleted = true;
-                    if (! $execution->fresh()->s3_cleanup_pending) {
+                    if (! $execution->s3_cleanup_pending && ! $execution->hasLiveS3Copies()) {
                         $filename = null;
                     }
                 } catch (Throwable $cleanupException) {
@@ -598,7 +614,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             }
 
             $execution->update([
-                'status' => $execution->hasUsablePrimarySnapshot() ? 'success' : 'failed',
+                'status' => ($execution->hasUsablePrimarySnapshot() || $execution->hasLiveS3Copies()) ? 'success' : 'failed',
                 'message' => $this->redact(($exception?->getMessage() ?? 'Volume backup timed out or was terminated.').$recoveryError),
                 'finished_at' => $execution->finished_at ?? now(),
                 'filename' => $filename,
@@ -787,17 +803,19 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
     /**
      * Mounts the backup source read-only for a streaming capture.
      */
-    private function startStreamHelper(string $verifySourceCommand, string $source, string $containerName, string $image, Server $server, string $environment = '', ?int $expiresIn = null): void
+    private function startStreamHelper(string $verifySourceCommand, string $source, string $containerName, string $image, Server $server, string $environment = '', ?int $expiresIn = null, ?string $stateDirectory = null): void
     {
-        instant_remote_process([
+        instant_remote_process(array_filter([
             $verifySourceCommand,
+            $stateDirectory === null ? null : 'install -d -m 700 '.escapeshellarg($stateDirectory),
             'docker rm -f '.escapeshellarg($containerName).' >/dev/null 2>&1 || true',
             'docker run -d --rm --name '.escapeshellarg($containerName)
                 .' '.$environment
                 .' -v '.escapeshellarg($source.':/volume:ro')
+                .($stateDirectory === null ? '' : ' --mount '.escapeshellarg('type=bind,source='.devHostDockerPath($server, $stateDirectory).',target=/archive-state'))
                 .($expiresIn === null ? '' : ' --entrypoint sleep')
                 .' '.escapeshellarg($image).($expiresIn === null ? '' : ' '.$expiresIn).' >/dev/null',
-        ], $server, timeout: $this->timeout, disableMultiplexing: true);
+        ]), $server, timeout: $this->timeout, disableMultiplexing: true);
     }
 
     /**
@@ -827,7 +845,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         );
     }
 
-    private function streamToMultipleS3Command(Collection $destinations, string $archive, array $locations, string $container, string $image, Server $server, int $deadline): string
+    private function streamToMultipleS3Command(Collection $destinations, string $archive, array $locations, string $container, string $image, Server $server, int $deadline, ?string $state = null): string
     {
         $uploads = [];
         foreach ($destinations as $storage) {
@@ -847,7 +865,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
                 $bucket = escapeshellarg($alias.'/'.$storage->bucket);
                 $object = escapeshellarg($alias.'/'.$storage->bucket.$locations[$storage->id]);
-                $env = 'export MC_REGION='.escapeshellarg($storage->region ?: 'us-east-1').'; '
+                $env = 'export MC_JSON=false MC_QUIET=false MC_NO_COLOR=true MC_REGION='.escapeshellarg($storage->region ?: 'us-east-1').'; '
                     .($storage->skip_tls_verification ? 'export MC_INSECURE=true; ' : '');
                 $retention = instant_remote_process([
                     'docker exec '.$storage->minioClientEnvOptions().' '.escapeshellarg($container)
@@ -875,19 +893,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             throw new \RuntimeException('None of the selected S3 storages could be reached.');
         }
 
-        return 'docker exec '.escapeshellarg($container).' '.BackupArchiveStream::command($archive, $uploads);
-    }
-
-    /** @return array<int|string, int> */
-    private function readStreamResults(string $output): array
-    {
-        preg_match_all('/^(size|[0-9]+)=([0-9]+)$/m', $output, $matches, PREG_SET_ORDER);
-        $results = [];
-        foreach ($matches as [, $key, $bytes]) {
-            $results[$key] = (int) $bytes;
-        }
-
-        return $results;
+        return 'docker exec '.escapeshellarg($container).' '.BackupArchiveStream::command($archive, $uploads, $state);
     }
 
     /** @return list<string> */

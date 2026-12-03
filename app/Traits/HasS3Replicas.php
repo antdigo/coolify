@@ -37,7 +37,7 @@ trait HasS3Replicas
                     throw new \RuntimeException('The S3 storage used by an existing backup is unavailable.');
                 }
                 if (filled($this->filename)) {
-                    deleteBackupsS3($replica->getRawOriginal('object_path') ?? $this->filename, $replica->s3);
+                    deleteBackupsS3($this->filename, $replica->s3);
                 }
                 $replica->update(['s3_storage_deleted' => true]);
             }

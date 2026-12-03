@@ -3,7 +3,9 @@
 namespace App\Jobs;
 
 use App\Models\ScheduledVolumeBackupExecution;
+use App\Models\Server;
 use App\Notifications\VolumeBackup\RecoveryFailed;
+use App\Support\BackupArchiveStream;
 use Aws\S3\Exception\S3Exception;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeEncrypted;
@@ -13,6 +15,7 @@ use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\Middleware\WithoutOverlapping;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 use RuntimeException;
 use Throwable;
@@ -307,6 +310,12 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             ->where(fn ($query) => $query->whereNull('s3_uploaded')->orWhere('s3_uploaded', false))
             ->get();
 
+        if ($execution->s3Replicas()->whereNotNull('object_path')->exists()) {
+            self::recoverStreamedArchive($execution, $replicas);
+
+            return;
+        }
+
         if ($replicas->isEmpty() || blank($execution->filename)) {
             self::skipRecovery(
                 $execution,
@@ -321,7 +330,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         foreach ($replicas as $replica) {
             try {
                 if ($replica->s3) {
-                    deleteBackupsS3($replica->object_path ?? $execution->filename, $replica->s3);
+                    deleteBackupsS3($execution->filename, $replica->s3);
                 }
                 $replica->update(['s3_storage_deleted' => true]);
             } catch (Throwable $exception) {
@@ -336,6 +345,81 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         }
 
         $execution->update(['s3_cleanup_pending' => false]);
+    }
+
+    private static function recoverStreamedArchive(ScheduledVolumeBackupExecution $execution, Collection $replicas): void
+    {
+        $server = $execution->scheduledVolumeBackup?->server();
+        if (! $server) {
+            throw new RuntimeException('The server holding the archive stream receipt is unavailable.');
+        }
+
+        $state = self::streamStateDirectory($execution).'/result';
+        $container = escapeshellarg('volume-backup-'.$execution->uuid);
+        $script = 'running=$(docker ps -aq --filter '.escapeshellarg('name=^/volume-backup-'.$execution->uuid.'$').') || exit 1; '
+            .'[ -z "$running" ] || docker rm -f '.$container.' >/dev/null || exit 1; '
+            .'if [ -f '.escapeshellarg($state).' ]; then cat '.escapeshellarg($state).'; fi';
+        $output = instant_remote_process(['sh -c '.escapeshellarg($script)], $server, timeout: 15, disableMultiplexing: true, maxAttempts: 1);
+        $results = BackupArchiveStream::results((string) $output);
+        $size = $results['size'] ?? 0;
+        $failure = null;
+
+        foreach ($replicas as $replica) {
+            try {
+                $present = $size > 0 && $replica->s3 && $replica->object_path;
+                $uploaded = $present && (($results[$replica->s3_storage_id] ?? null) === $size);
+                if ($present && ! $uploaded) {
+                    $key = ltrim($replica->object_path, '/');
+                    $objects = $replica->s3->filesystem()->getClient()->listObjectsV2([
+                        'Bucket' => $replica->s3->bucket,
+                        'Prefix' => $key,
+                        'MaxKeys' => 1,
+                    ]);
+                    $object = $objects['Contents'][0] ?? [];
+                    if (($object['Key'] ?? null) === $key) {
+                        if ((int) $object['Size'] !== $size) {
+                            throw new RuntimeException('The S3 archive size does not match the capture receipt.');
+                        }
+                        $uploaded = true;
+                    }
+                }
+                $replica->update(['s3_uploaded' => $uploaded, 's3_storage_deleted' => ! $uploaded, 'message' => $uploaded ? null : $replica->message]);
+            } catch (Throwable $exception) {
+                $failure ??= $exception;
+            }
+        }
+
+        $execution->refreshS3Summary();
+        if ($execution->hasLiveS3Copies()) {
+            $execution->update([
+                'status' => 'success',
+                'size' => $size ?: $execution->size,
+                'finished_at' => $execution->finished_at ?? now(),
+            ]);
+        } elseif ($failure === null) {
+            $execution->update(['status' => 'failed', 'finished_at' => $execution->finished_at ?? now()]);
+        }
+
+        if ($failure) {
+            throw $failure;
+        }
+
+        $execution->update(['s3_cleanup_pending' => false]);
+        self::clearStreamState($execution, $server);
+    }
+
+    public static function streamStateDirectory(ScheduledVolumeBackupExecution $execution): string
+    {
+        return backup_dir().'/.streams/'.$execution->uuid;
+    }
+
+    public static function clearStreamState(ScheduledVolumeBackupExecution $execution, Server $server): void
+    {
+        $directory = self::streamStateDirectory($execution);
+        instant_remote_process([
+            'rm -f '.escapeshellarg($directory.'/result').' '.escapeshellarg($directory.'/result.pending'),
+            'rmdir '.escapeshellarg($directory).' 2>/dev/null || true',
+        ], $server, throwError: false, timeout: 10, disableMultiplexing: true, maxAttempts: 1);
     }
 
     /**
