@@ -101,6 +101,7 @@ function fakeMultiDestinationS3Client(): S3Client
 {
     $client = Mockery::mock(S3Client::class);
     $client->shouldReceive('getObjectLockConfiguration')->byDefault()->andReturn(new Result);
+    $client->shouldReceive('listObjectsV2')->withArgs(fn (array $query) => isset($query['Delimiter']))->byDefault()->andReturn(new Result);
 
     return $client;
 }
@@ -109,7 +110,6 @@ function fakeMultiDestinationS3Disks(): FilesystemAdapter
 {
     $sshDisk = Storage::fake('ssh-keys');
     $disk = Mockery::mock(FilesystemAdapter::class);
-    $disk->shouldReceive('files')->zeroOrMoreTimes()->andReturn([]);
     $disk->shouldReceive('getClient')->byDefault()->andReturn(fakeMultiDestinationS3Client());
     $disk->shouldReceive('delete')->zeroOrMoreTimes()->andReturnTrue();
     Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
@@ -204,7 +204,7 @@ it('keeps reconciliation pending when one streamed destination may still commit'
     $disk = fakeMultiDestinationS3Disks();
     $client = fakeMultiDestinationS3Client();
     $disk->shouldReceive('getClient')->andReturn($client);
-    $client->shouldReceive('listObjectsV2')->once()->withArgs(fn (array $query) => $query['Bucket'] === $second->bucket)
+    $client->shouldReceive('listObjectsV2')->once()->withArgs(fn (array $query) => $query['Bucket'] === $second->bucket && ! isset($query['Delimiter']))
         ->andReturn(new Result);
     fakeRemoteProcesses([
         '*relay_archive*' => "size=128\n{$first->id}=128",

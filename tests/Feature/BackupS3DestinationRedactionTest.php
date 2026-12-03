@@ -140,7 +140,7 @@ it('redacts the credentials of every S3 destination from a volume backup upload 
     $backup->syncS3Storages($this->storages->pluck('id')->all());
     $sshDisk = Storage::fake('ssh-keys');
     $disk = Mockery::mock(FilesystemAdapter::class);
-    $disk->shouldReceive('files')->zeroOrMoreTimes()->andReturn([]);
+    $disk->shouldReceive('getClient->listObjectsV2')->zeroOrMoreTimes()->andReturn([]);
     $disk->shouldReceive('delete')->zeroOrMoreTimes()->andReturnTrue();
     Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
     Storage::shouldReceive('build')->zeroOrMoreTimes()->andReturn($disk);

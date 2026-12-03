@@ -527,7 +527,9 @@ describe('POST /api/v1/s3-storages/{uuid}/validate', function () {
         $storage = createS3StorageForTeam($this->team);
 
         $disk = Mockery::mock(FilesystemAdapter::class);
-        $disk->expects('files')->with('data/coolify/backups')->once()->andReturn([]);
+        $disk->expects('getClient->listObjectsV2')->with([
+            'Bucket' => $storage->bucket, 'Prefix' => 'data/coolify/backups/', 'Delimiter' => '/', 'MaxKeys' => 1,
+        ])->once()->andReturn([]);
         Storage::expects('build')->once()->andReturn($disk);
 
         $response = $this->withHeaders([
@@ -548,7 +550,7 @@ describe('POST /api/v1/s3-storages/{uuid}/validate', function () {
         $storage = createS3StorageForTeam($this->team, ['is_usable' => true]);
 
         $disk = Mockery::mock(FilesystemAdapter::class);
-        $disk->expects('files')
+        $disk->expects('getClient->listObjectsV2')
             ->once()
             ->andThrow(new RuntimeException('Access Denied'));
         Storage::expects('build')->once()->andReturn($disk);
@@ -583,7 +585,7 @@ describe('POST /api/v1/s3-storages/{uuid}/validate', function () {
         $storage = createS3StorageForTeam($this->team, ['name' => 'Audit Storage']);
 
         $disk = Mockery::mock(FilesystemAdapter::class);
-        $disk->expects('files')->once()->andReturn([]);
+        $disk->expects('getClient->listObjectsV2')->once()->andReturn([]);
         Storage::expects('build')->once()->andReturn($disk);
 
         $auditChannel = Mockery::mock();

@@ -11,7 +11,7 @@ it('tests the S3 connection with the values currently entered in the form', func
     }
 
     $disk = Mockery::mock(FilesystemAdapter::class);
-    $disk->expects('files')->once()->andReturn([]);
+    $disk->expects('getClient->listObjectsV2')->once()->andReturn([]);
     $testedConfig = null;
 
     Storage::expects('build')

@@ -317,7 +317,7 @@ describe('backup job', function () {
         S3Storage::query()->update(['endpoint' => 'https://8.8.8.8']);
         S3Storage::query()->where('name', 'First')->update(['region' => 'ru-central-1']);
         $disk = Mockery::mock(FilesystemAdapter::class);
-        $disk->shouldReceive('files')->andReturn([]);
+        $disk->shouldReceive('getClient->listObjectsV2')->andReturn([]);
         $sshDisk = Storage::disk('ssh-keys');
         Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
         Storage::shouldReceive('build')->andReturn($disk);
@@ -348,7 +348,7 @@ describe('backup job', function () {
         $backup = createMultiS3Backup();
         S3Storage::query()->update(['endpoint' => 'https://8.8.8.8']);
         $disk = Mockery::mock(FilesystemAdapter::class);
-        $disk->shouldReceive('files')->andReturn([]);
+        $disk->shouldReceive('getClient->listObjectsV2')->andReturn([]);
         $sshDisk = Storage::disk('ssh-keys');
         Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
         Storage::shouldReceive('build')->andReturn($disk);

@@ -61,7 +61,7 @@ function s3ArgvTestSetup(string $sshUser): array
         'is_usable' => true,
     ]);
     $disk = Mockery::mock(FilesystemAdapter::class);
-    $disk->shouldReceive('files')->zeroOrMoreTimes()->andReturn([]);
+    $disk->shouldReceive('getClient->listObjectsV2')->zeroOrMoreTimes()->andReturn([]);
     $disk->shouldReceive('delete')->zeroOrMoreTimes()->andReturnTrue();
     $disk->shouldReceive('temporaryUploadUrl')->zeroOrMoreTimes()
         ->andReturnUsing(fn (string $key) => ['url' => "https://8.8.8.8/storage/v1/s3/bucket/{$key}?X-Amz-Signature=presigned", 'headers' => []]);

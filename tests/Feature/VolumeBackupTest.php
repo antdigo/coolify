@@ -1878,7 +1878,7 @@ it('keeps the upload destination on the volume backup execution', function () {
     ]);
     $sshDisk = Storage::fake('ssh-keys');
     $disk = Mockery::mock();
-    $disk->shouldReceive('files')->zeroOrMoreTimes()->andReturn([]);
+    $disk->shouldReceive('getClient->listObjectsV2')->zeroOrMoreTimes()->andReturn([]);
     $disk->shouldReceive('delete')->zeroOrMoreTimes()->andReturnTrue();
     Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
     Storage::shouldReceive('build')->zeroOrMoreTimes()->andReturn($disk);
@@ -1922,7 +1922,7 @@ it('streams S3-only volume backups with Content-MD5 on Object Lock buckets and w
     ]);
     $sshDisk = Storage::fake('ssh-keys');
     $disk = Mockery::mock(FilesystemAdapter::class);
-    $disk->shouldReceive('files')->once()->andReturn([]);
+    $disk->shouldReceive('getClient->listObjectsV2')->once()->andReturn([]);
     $disk->shouldReceive('delete')->zeroOrMoreTimes()->andReturnTrue();
     Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
     Storage::shouldReceive('build')->once()->andReturn($disk);
@@ -1984,7 +1984,7 @@ it('fails an unsupported S3 stream without falling back to a local archive', fun
     ]);
     $sshDisk = Storage::fake('ssh-keys');
     $disk = Mockery::mock(FilesystemAdapter::class);
-    $disk->shouldReceive('files')->zeroOrMoreTimes()->andReturn([]);
+    $disk->shouldReceive('getClient->listObjectsV2')->zeroOrMoreTimes()->andReturn([]);
     $disk->shouldReceive('delete')->once()->andReturnTrue();
     Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
     Storage::shouldReceive('build')->zeroOrMoreTimes()->andReturn($disk);
@@ -2033,7 +2033,7 @@ it('keeps local-first archive creation and mc copy when retaining a local volume
     ]);
     $sshDisk = Storage::fake('ssh-keys');
     $disk = Mockery::mock(FilesystemAdapter::class);
-    $disk->shouldReceive('files')->once()->andReturn([]);
+    $disk->shouldReceive('getClient->listObjectsV2')->once()->andReturn([]);
     $disk->shouldReceive('delete')->zeroOrMoreTimes()->andReturnTrue();
     Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
     Storage::shouldReceive('build')->once()->andReturn($disk);

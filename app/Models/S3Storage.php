@@ -582,7 +582,7 @@ class S3Storage extends BaseModel
                     throw new \RuntimeException('S3 bucket name is not allowed: '.$validator->errors()->first('bucket'));
                 }
 
-                $this->listFilesWithAddressingStyleFallback(ltrim($backupPrefix ?? backup_dir(), '/'));
+                $this->probeBackupPrefix(trim($backupPrefix ?? backup_dir(), '/').'/');
             } else {
                 $validator = Validator::make(
                     $this->only(['endpoint', 'key', 'secret', 'private_key_id']),
@@ -882,10 +882,16 @@ class S3Storage extends BaseModel
      * Tests ListObjectsV2 under the backup prefix. When the provider rejects path-style URLs, it tests again
      * with virtual-hosted-style URLs and keeps that style when it works.
      */
-    private function listFilesWithAddressingStyleFallback(string $prefix): void
+    private function probeBackupPrefix(string $prefix): void
     {
+        $probe = fn () => $this->filesystem()->getClient()->listObjectsV2([
+            'Bucket' => $this->bucket,
+            'Prefix' => $prefix,
+            'Delimiter' => '/',
+            'MaxKeys' => 1,
+        ]);
         try {
-            $this->filesystem()->files($prefix);
+            $probe();
         } catch (\Throwable $exception) {
             if (! $this->usesPathStyleEndpoint() || ! self::isPathStyleRejection($exception)) {
                 throw $exception;
@@ -893,7 +899,7 @@ class S3Storage extends BaseModel
 
             $this->use_path_style_endpoint = false;
             try {
-                $this->filesystem()->files($prefix);
+                $probe();
             } catch (\Throwable) {
                 $this->use_path_style_endpoint = true;
 
