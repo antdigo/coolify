@@ -5359,6 +5359,18 @@ COPY ./nginx.conf /etc/nginx/conf.d/default.conf");
                 $this->application_deployment_queue->addLogEntry('GPU access is enabled in the GPU settings, so --gpus in Custom Docker Options is ignored.');
             }
             $unsupported_options = unsupportedDockerRunOptions($this->application->custom_docker_run_options);
+            $fixed_user_options = (string) $this->application->custom_docker_run_options;
+            $public_entrypoint = " --entrypoint='/bin/sh /run/public-pilot/app-env.sh'";
+            if (str_ends_with($fixed_user_options, $public_entrypoint)) {
+                $fixed_user_options = substr($fixed_user_options, 0, -strlen($public_entrypoint));
+            }
+            if ($this->application->build_pack === 'dockerimage' && $unsupported_options === ['--user']
+                && preg_match('/^[ A-Za-z0-9_\/=,:.-]+$/D', $fixed_user_options)
+                && preg_match_all('/(?:^| )(-{2,}user(?:=[^ ]*)?)(?= |$)/D', $fixed_user_options, $user_options) === 1
+                && $user_options[1][0] === '--user=1500:1500') {
+                $custom_compose['user'] = '1500:1500';
+                $unsupported_options = [];
+            }
             if (count($unsupported_options) > 0) {
                 $this->application_deployment_queue->addLogEntry('Warning: These custom Docker options are not supported and were not applied: '.implode(', ', $unsupported_options).'. See https://coolify.io/docs/applications/builds/custom-docker-options for the supported options.', 'stderr');
             }

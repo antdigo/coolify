@@ -115,3 +115,26 @@ it('does not warn when all custom docker options are supported', function () {
         $queue->shouldNotReceive('addLogEntry');
     });
 });
+
+it('runs the image with the platform uid and gid', function (string $options) {
+    $service = generateComposeServiceWithCustomDockerOptions($options, function ($queue) {
+        $queue->shouldNotReceive('addLogEntry');
+    });
+
+    expect($service)->toHaveKey('user', '1500:1500');
+})->with([
+    '--user=1500:1500',
+    "--init --user=1500:1500 --entrypoint='/bin/sh /run/public-pilot/app-env.sh'",
+]);
+
+it('keeps unsupported user options out of the generated compose service', function (string $options) {
+    $service = generateComposeServiceWithCustomDockerOptions($options, function ($queue) {
+        $queue->shouldReceive('addLogEntry')->once();
+    });
+
+    expect($service)->not->toHaveKey('user');
+})->with([
+    '--user=0:0',
+    '--user=1500:1500 --user=1500:1500',
+    '--user=1500:1500 --network=host',
+]);
