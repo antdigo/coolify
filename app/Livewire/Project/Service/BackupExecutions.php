@@ -46,7 +46,8 @@ class BackupExecutions extends Component
 
     public bool $executionModalOpen = false;
 
-    public ?array $selectedExecution = null;
+    #[Locked]
+    public ?string $selectedExecutionUuid = null;
 
     public function getListeners(): array
     {
@@ -86,7 +87,7 @@ class BackupExecutions extends Component
         $this->authorize('view', $this->service);
         $execution = $this->executionQuery($executionUuid)->first();
         abort_unless($execution, 404);
-        $this->selectedExecution = $this->formatExecutions(collect([$execution]))->first();
+        $this->selectedExecutionUuid = $executionUuid;
         $this->executionModalOpen = true;
     }
 
@@ -147,7 +148,7 @@ class BackupExecutions extends Component
     public function closeExecutionModal(): void
     {
         $this->executionModalOpen = false;
-        $this->selectedExecution = null;
+        $this->selectedExecutionUuid = null;
     }
 
     public function render(): View
@@ -159,9 +160,15 @@ class BackupExecutions extends Component
             $executions = $this->executionQuery()->paginate($this->perPage, pageName: 'executionsPage');
         }
         $executions->setCollection($this->formatExecutions($executions->getCollection()));
+        $selectedExecution = null;
+        if ($this->selectedExecutionUuid !== null) {
+            $selectedExecution = $executions->getCollection()->firstWhere('uuid', $this->selectedExecutionUuid)
+                ?? $this->formatExecutions($this->executionQuery($this->selectedExecutionUuid)->get())->first();
+        }
 
         return view('livewire.project.service.backup-executions', [
             'executions' => $executions,
+            'selectedExecution' => $selectedExecution,
             's3Downloads' => $this->s3BackupDownloadsEnabled(),
         ]);
     }
@@ -219,9 +226,13 @@ class BackupExecutions extends Component
             ->whereIn('id', $rows->where('type', 'storage')->pluck('id'))
             ->get()->keyBy('id');
 
+        $destinationIds = $volumeExecutions->where('backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL)
+            ->loadMissing(['scheduledVolumeBackup.s3Storages:id', 'scheduledVolumeBackup.s3:id'])
+            ->pluck('scheduledVolumeBackup', 'scheduled_volume_backup_id')
+            ->map(fn (ScheduledVolumeBackup $backup) => $backup->snapshotDestinationIds());
         $serviceTeamId = $this->service->team()?->id;
 
-        return $rows->map(function (object $row) use ($databaseExecutions, $volumeExecutions, $serviceTeamId): array {
+        return $rows->map(function (object $row) use ($databaseExecutions, $volumeExecutions, $serviceTeamId, $destinationIds): array {
             $isDatabase = $row->type === 'database';
             $execution = $isDatabase ? $databaseExecutions->get($row->id) : $volumeExecutions->get($row->id);
             $incremental = ! $isDatabase && $execution->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL;
@@ -240,28 +251,17 @@ class BackupExecutions extends Component
                 'schedule' => $schedule->frequency,
                 's3_tooltip' => $s3Storages === '' ? null : 'S3 storage: '.$s3Storages,
                 'status' => $execution->status,
-                'status_label' => match (true) {
-                    $incremental && $execution->source_incomplete => 'Partial source',
-                    $incremental && $execution->status === 'success' && $execution->s3_uploaded === false => 'Delivery warning',
-                    default => str($execution->status)->headline()->toString(),
-                },
+                'status_label' => $incremental ? $execution->statusLabel() : str($execution->status)->headline()->toString(),
                 'incremental' => $incremental,
-                'can_retry_delivery' => $incremental && $execution->canRetryDelivery(),
+                'can_retry_delivery' => $incremental && $execution->canRetryDelivery($destinationIds[$schedule->id]),
                 'snapshot_id' => $incremental ? $execution->snapshot_id : null,
                 'repository_path' => $incremental ? $execution->repository_path : null,
                 'local_snapshot' => $incremental && $execution->local_repository,
-                'local_status' => $execution->local_storage_deleted ? 'Unavailable' : ($execution->source_incomplete ? 'Partial' : 'Available'),
+                'local_status' => $incremental ? $execution->localSnapshotStatus() : null,
                 'destinations' => $incremental ? $execution->s3Replicas->map(fn ($replica): array => [
                     'id' => $replica->id,
                     'name' => $replica->s3?->team_id === $serviceTeamId ? $replica->s3->name : 'Unavailable',
-                    'status' => match (true) {
-                        $replica->s3_storage_deleted => 'Deleted',
-                        $replica->s3_uploaded === true => 'Delivered',
-                        $execution->source_incomplete && $replica->s3_storage_id === $execution->s3_storage_id => 'Partial',
-                        $replica->s3_uploaded === false => 'Failed',
-                        $execution->status === 'running' => 'Pending',
-                        default => 'Not uploaded',
-                    },
+                    'status' => $execution->replicaStatus($replica),
                     'snapshot_id' => $replica->snapshot_id,
                 ])->all() : [],
                 'started_at' => $execution->created_at,

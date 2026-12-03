@@ -2635,6 +2635,10 @@ class ServerTransferImporter
                 $uuid = new_public_id();
             }
 
+            // Bundles carry stored settings. Older exports wrote "once" even for full archives.
+            if (($backupPayload['backup_mode'] ?? null) === ScheduledVolumeBackup::MODE_FULL) {
+                $backupPayload['full_backup_frequency'] = 'every_run';
+            }
             $format = ScheduledVolumeBackup::formatSettings($backupPayload);
             $mode = $format['backup_mode'];
             $s3Ids = $this->importedBackupS3StorageIds($backupPayload);

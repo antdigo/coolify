@@ -41,12 +41,6 @@
                         @php
                             $incremental = $execution->backup_mode === \App\Models\ScheduledVolumeBackup::MODE_INCREMENTAL;
                             $finishedAt = $execution->finished_at ?? $execution->updated_at;
-                            $statusLabel = match (true) {
-                                $execution->status === 'running' => 'In progress',
-                                $execution->source_incomplete => 'Partial source',
-                                $execution->status === 'success' && $execution->s3_uploaded === false => $incremental ? 'Delivery warning' : 'S3 warning',
-                                default => str($execution->status)->headline()->toString(),
-                            };
                             $statusType = match (true) {
                                 $execution->source_incomplete, $execution->status === 'running' => 'warning',
                                 $execution->status === 'success' => $execution->s3_uploaded === false ? 'warning' : 'success',
@@ -84,7 +78,7 @@
                         <div wire:key="volume-backup-execution-{{ $execution->id }}"
                             class="data-table-row volume-backup-executions-grid min-h-16 items-center gap-x-3 border-b border-neutral-200 text-[12px] last:border-b-0 dark:border-white/[0.07]">
                             <span>
-                                <x-status-badge :status="$statusLabel" :type="$statusType" :pulse="$execution->status === 'running'" />
+                                <x-status-badge :status="$execution->statusLabel()" :type="$statusType" :pulse="$execution->status === 'running'" />
                             </span>
 
                             <span class="min-w-0">
@@ -123,24 +117,23 @@
                             </span>
 
                             <span class="flex flex-wrap gap-1">
-                                @if (! $incremental || $execution->local_repository)
-                                    <x-status-badge :status="$execution->local_storage_deleted ? ($incremental ? 'Local unavailable' : 'Local deleted') : 'Local'"
+                                @if ($incremental && $execution->local_repository)
+                                    @php($localStatus = $execution->localSnapshotStatus())
+                                    <x-status-badge label="Local repository" :status="$localStatus"
+                                        :type="match ($localStatus) { 'Available' => 'success', 'Partial' => 'warning', default => 'neutral' }" />
+                                @elseif (! $incremental)
+                                    <x-status-badge :status="$execution->local_storage_deleted ? 'Local deleted' : 'Local'"
                                         :type="$execution->local_storage_deleted ? 'neutral' : 'success'" />
                                 @endif
                                 @foreach ($s3Replicas as $replica)
+                                    @php($replicaStatus = $execution->replicaStatus($replica))
                                     <span wire:key="volume-backup-replica-{{ $replica->id }}" class="min-w-0 max-w-full">
                                         <x-status-badge
                                             :label="$replica->s3?->team_id === $backup->team_id ? $replica->s3->name : 'Unavailable'"
-                                            :status="$replica->s3_storage_deleted
-                                                ? 'deleted'
-                                                : match ($replica->s3_uploaded) {
-                                                    true => $incremental ? 'delivered' : null,
-                                                    false => $incremental && $execution->source_incomplete && $replica->s3_storage_id === $execution->s3_storage_id ? 'partial' : 'failed',
-                                                    default => $execution->status === 'running' ? 'pending' : 'not uploaded',
-                                                }"
-                                            :type="$replica->s3_storage_deleted || $replica->s3_uploaded === null
-                                                ? 'neutral'
-                                                : ($replica->s3_uploaded ? 'success' : 'error')"
+                                            :status="$incremental ? $replicaStatus : ($replicaStatus === 'Delivered' ? null : strtolower($replicaStatus))"
+                                            :type="match ($replicaStatus) {
+                                                'Delivered' => 'success', 'Partial' => 'warning', 'Failed' => 'error', default => 'neutral',
+                                            }"
                                             :title="$replica->message" />
                                         @if ($incremental && $replica->snapshot_id)
                                             <x-forms.copy-input :text="$replica->snapshot_id" />
@@ -215,7 +208,7 @@
                                         </x-slot:trigger>
                                     </x-modal-confirmation>
                                 @endif
-                                @if ($incremental && $execution->canRetryDelivery())
+                                @if ($incremental && $execution->canRetryDelivery($currentDestinationIds))
                                     @can('manageBackups', $resource)
                                         <x-forms.button type="button" wire:click="retryDelivery({{ $execution->id }})"
                                             wire:loading.attr="disabled" wire:target="retryDelivery({{ $execution->id }})">Retry delivery</x-forms.button>

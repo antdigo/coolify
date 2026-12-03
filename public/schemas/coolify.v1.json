@@ -1202,7 +1202,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Full archives on every run or incremental snapshots."
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -1222,7 +1222,7 @@
                                     "monthly"
                                 ],
                                 "default": "every_run",
-                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -1686,7 +1686,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Full archives on every run or incremental snapshots."
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -1706,7 +1706,7 @@
                                     "monthly"
                                 ],
                                 "default": "every_run",
-                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -2261,7 +2261,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Full archives on every run or incremental snapshots."
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -2281,7 +2281,7 @@
                                     "monthly"
                                 ],
                                 "default": "every_run",
-                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -2846,7 +2846,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Full archives on every run or incremental snapshots."
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -2866,7 +2866,7 @@
                                     "monthly"
                                 ],
                                 "default": "every_run",
-                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -3419,7 +3419,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Full archives on every run or incremental snapshots."
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -3439,7 +3439,7 @@
                                     "monthly"
                                 ],
                                 "default": "every_run",
-                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -4004,7 +4004,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Full archives on every run or incremental snapshots."
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -4024,7 +4024,7 @@
                                     "monthly"
                                 ],
                                 "default": "every_run",
-                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -4565,7 +4565,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Full archives on every run or incremental snapshots."
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -4585,7 +4585,7 @@
                                     "monthly"
                                 ],
                                 "default": "every_run",
-                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -5126,7 +5126,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Full archives on every run or incremental snapshots."
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -5146,7 +5146,7 @@
                                     "monthly"
                                 ],
                                 "default": "every_run",
-                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -5675,7 +5675,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Full archives on every run or incremental snapshots."
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -5695,7 +5695,7 @@
                                     "monthly"
                                 ],
                                 "default": "every_run",
-                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -6230,7 +6230,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Full archives on every run or incremental snapshots."
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -6250,7 +6250,7 @@
                                     "monthly"
                                 ],
                                 "default": "every_run",
-                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",
@@ -6755,7 +6755,7 @@
                                     "incremental"
                                 ],
                                 "default": "full",
-                                "description": "Full archives on every run or incremental snapshots."
+                                "description": "Legacy selector used when full_backup_frequency is omitted."
                             },
                             "disable_local_backup": {
                                 "type": "boolean"
@@ -6775,7 +6775,7 @@
                                     "monthly"
                                 ],
                                 "default": "every_run",
-                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data."
+                                "description": "Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data. This setting takes precedence over backup_mode."
                             },
                             "missing_backup_notification_days": {
                                 "type": "integer",

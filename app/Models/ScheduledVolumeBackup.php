@@ -48,16 +48,22 @@ class ScheduledVolumeBackup extends BaseModel
         'missing_backup_notification_days',
     ];
 
-    /** Older schedules express the same choice using backup_mode and an incremental period. */
+    /** On input the cadence selects the format. Older clients only send backup_mode. */
     public static function formatSettings(array $settings): array
     {
-        $period = $settings['full_backup_frequency'] ?? null;
-        $mode = $settings['backup_mode'] ?? ($period === null ? self::MODE_FULL : self::MODE_INCREMENTAL);
-        if ($period === 'every_run' || $mode === self::MODE_FULL) {
-            return ['backup_mode' => self::MODE_FULL, 'full_backup_frequency' => 'once'];
-        }
+        $period = $settings['full_backup_frequency']
+            ?? (($settings['backup_mode'] ?? null) === self::MODE_INCREMENTAL ? 'once' : 'every_run');
 
-        return ['backup_mode' => $mode, 'full_backup_frequency' => $period ?? 'once'];
+        return [
+            'backup_mode' => $period === 'every_run' ? self::MODE_FULL : self::MODE_INCREMENTAL,
+            'full_backup_frequency' => $period,
+        ];
+    }
+
+    /** Existing archive schedules can have the database default of "once". */
+    public function fullBackupFrequency(): string
+    {
+        return $this->backup_mode === self::MODE_INCREMENTAL ? $this->full_backup_frequency : 'every_run';
     }
 
     protected function casts(): array

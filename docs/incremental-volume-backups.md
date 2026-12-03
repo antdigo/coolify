@@ -9,7 +9,7 @@ Open **Backups** on the application or service and select its volume or director
 | Monthly | The first run of each calendar month starts an independent repository. |
 | Once | Runs share a single repository. Set all retention limits to zero for unlimited history. |
 
-The API and Project Config accept the same four values in `full_backup_frequency`: `every_run`, `weekly`, `monthly` or `once`. Omitting the format keeps the standard archive default.
+The API and Project Config accept the same four values in `full_backup_frequency`: `every_run`, `weekly`, `monthly` or `once`. For example, set `"frequency": "daily", "full_backup_frequency": "weekly"` for daily snapshots that share data within each week. An explicit cadence takes precedence over `backup_mode`. Older clients can still send `backup_mode` alone. Omitting both fields selects the standard archive.
 
 Calendar boundaries use the server timezone. Every restic snapshot describes the full file tree visible to that capture and can be restored by ID. The **Size** column reports the packed data added by the capture. At each location, archives and snapshots share the same count, age and size limits, including after a frequency change. The size limit counts archive files and the actual size of restic data packs in active repositories. Shared packs count once. When the total exceeds the limit, Coolify removes the oldest eligible points and measures the remaining packs after pruning. The size limit preserves the newest complete point and a primary still needed for delivery. These can exceed the configured budget. Repository metadata and provider-side object versions are outside this calculation.
 

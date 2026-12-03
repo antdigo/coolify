@@ -83,9 +83,41 @@ class ScheduledVolumeBackupExecution extends BaseModel
             && $replica->snapshot_id === $this->snapshot_id && $replica->s3_uploaded === true && ! $replica->s3_storage_deleted);
     }
 
-    public function canRetryDelivery(): bool
+    public function statusLabel(): string
     {
-        return in_array($this->status, ['success', 'failed'], true) && $this->hasUsablePrimarySnapshot() && $this->hasPendingDeliveries();
+        return match (true) {
+            $this->status === 'running' => 'In progress',
+            $this->source_incomplete => 'Partial source',
+            $this->status === 'success' && $this->s3_uploaded === false => $this->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL ? 'Delivery warning' : 'S3 warning',
+            default => str($this->status)->headline()->toString(),
+        };
+    }
+
+    public function localSnapshotStatus(): string
+    {
+        return match (true) {
+            $this->local_storage_deleted || blank($this->snapshot_id) => 'Unavailable',
+            $this->source_incomplete => 'Partial',
+            default => 'Available',
+        };
+    }
+
+    public function replicaStatus(VolumeBackupS3Replica $replica): string
+    {
+        return match (true) {
+            $replica->s3_storage_deleted => 'Deleted',
+            $this->source_incomplete && $replica->s3_storage_id !== null && $replica->s3_storage_id === $this->s3_storage_id => 'Partial',
+            $replica->s3_uploaded === true => 'Delivered',
+            $replica->s3_uploaded === false => 'Failed',
+            $this->status === 'running' => 'Pending',
+            default => 'Not uploaded',
+        };
+    }
+
+    /** @param list<int>|null $currentDestinationIds */
+    public function canRetryDelivery(?array $currentDestinationIds = null): bool
+    {
+        return in_array($this->status, ['success', 'failed'], true) && $this->hasUsablePrimarySnapshot() && $this->hasPendingDeliveries($currentDestinationIds);
     }
 
     /** @param list<int>|null $currentDestinationIds */

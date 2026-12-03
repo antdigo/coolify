@@ -27,7 +27,7 @@ class StorageBackups implements ChildRecords
         'frequency' => ['frequency', null, 'string'],
         'enabled' => ['enabled', true, 'boolean'],
         'backup_mode' => ['backup_mode', ScheduledVolumeBackup::MODE_FULL, 'string'],
-        'full_backup_frequency' => ['full_backup_frequency', 'once', 'string'],
+        'full_backup_frequency' => ['full_backup_frequency', 'every_run', 'string'],
         'save_s3' => ['save_s3', false, 'boolean'],
         'disable_local_backup' => ['disable_local_backup', false, 'boolean'],
         'stop_during_backup' => ['stop_during_backup', false, 'boolean'],
@@ -95,6 +95,7 @@ class StorageBackups implements ChildRecords
             foreach (self::FIELDS as $path => [$column]) {
                 $entry[$path] = $backup->{$column};
             }
+            $entry['full_backup_frequency'] = $backup->fullBackupFrequency();
             $names = $backup->selectedS3Storages()->pluck('name')->all();
             $entry['s3_storage'] = count($names) > 1 ? $names : ($names[0] ?? null);
             $result[$key] = $this->canonicalEntry($entry);
@@ -120,7 +121,8 @@ class StorageBackups implements ChildRecords
 
     private function canonicalEntry(array $entry): array
     {
-        $entry = array_replace($entry, ScheduledVolumeBackup::formatSettings($entry));
+        $entry['full_backup_frequency'] = ScheduledVolumeBackup::formatSettings($entry)['full_backup_frequency'];
+        unset($entry['backup_mode']);
         foreach (self::FIELDS as $path => [, $default, $jsonType]) {
             if (! array_key_exists($path, $entry)) {
                 continue;
@@ -179,12 +181,12 @@ class StorageBackups implements ChildRecords
         $properties['backup_mode'] += [
             'enum' => self::MODES,
             'default' => ScheduledVolumeBackup::MODE_FULL,
-            'description' => 'Full archives on every run or incremental snapshots.',
+            'description' => 'Legacy selector used when full_backup_frequency is omitted.',
         ];
         $properties['full_backup_frequency'] += [
             'enum' => ScheduledVolumeBackup::FULL_BACKUP_FREQUENCIES,
             'default' => 'every_run',
-            'description' => 'Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data.',
+            'description' => 'Every run uses the standard full archive. Once, weekly and monthly select the period for sharing snapshot data. This setting takes precedence over backup_mode.',
         ];
         ksort($properties);
 

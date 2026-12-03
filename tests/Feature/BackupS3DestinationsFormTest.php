@@ -372,7 +372,7 @@ it('shows each incremental snapshot ID and queues delivery retry only for a comp
     $execution->s3Replicas()->create(['s3_storage_id' => $this->secondStorage->id, 's3_uploaded' => false]);
 
     $component = Livewire::test(VolumeBackups::class, ['storage' => $this->volume, 'resource' => $this->application, 'section' => 'executions'])
-        ->assertSeeInOrder([str_repeat('a', 64), 'volume-backups/stable-repository', 'First S3', str_repeat('b', 64), 'Second S3 failed'])
+        ->assertSeeInOrder([str_repeat('a', 64), 'volume-backups/stable-repository', 'First S3', str_repeat('b', 64), 'Second S3 Failed'])
         ->assertDontSee('Download backup')
         ->assertSee('Delete backup');
 

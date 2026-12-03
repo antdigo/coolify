@@ -166,6 +166,15 @@ test('importing without the remote destination pauses only remote-only snapshot 
         ->and($backup->disable_local_backup)->toBe($remoteOnly);
 })->with([false, true]);
 
+test('full archives survive transfer from old and current bundles', function (string $period) {
+    $bundle = app(ServerTransferExporter::class)->export($this->server);
+    expect($bundle['volume_backups'][0]['full_backup_frequency'])->toBe('every_run');
+    $bundle['volume_backups'][0]['full_backup_frequency'] = $period;
+
+    $team = importTransferBundleIntoNewTeam($bundle, $this);
+    expect(ScheduledVolumeBackup::where('team_id', $team->id)->sole()->backup_mode)->toBe('full');
+})->with(['once', 'every_run']);
+
 test('older incremental bundles keep remote-only backups', function () {
     $bundle = app(ServerTransferExporter::class)->export($this->server);
     data_forget($bundle, 'volume_backups.*.full_backup_frequency');

@@ -300,7 +300,7 @@ it('keeps one schedule for a volume that two containers of a Compose service mou
 });
 
 it('round trips the incremental volume backup mode through Project Config', function () {
-    $desired = storageBackupsApp(['storage_backups' => ['app-data' => ['frequency' => 'daily', 'backup_mode' => 'incremental', 'full_backup_frequency' => 'monthly']]]);
+    $desired = storageBackupsApp(['storage_backups' => ['app-data' => ['frequency' => 'daily', 'backup_mode' => 'full', 'full_backup_frequency' => 'monthly']]]);
 
     $revision = storageBackupsApply($desired);
     expect($revision->status->value)->toBe('applied', (string) $revision->error)
@@ -309,11 +309,11 @@ it('round trips the incremental volume backup mode through Project Config', func
     $plan = storageBackupsPlan($desired);
     expect($plan->errors)->toBe([])->and($plan->changes)->toBe([]);
 
-    $exported = app(ConfigExporter::class)->export($this->fx['environment']);
-    expect(data_get(json_decode(json_encode($exported), true), 'resources.api.storage_backups.app-data.backup_mode'))
-        ->toBe('incremental');
-    expect(data_get(json_decode(json_encode($exported), true), 'resources.api.storage_backups.app-data.full_backup_frequency'))
-        ->toBe('monthly');
+    $exported = json_decode(json_encode(app(ConfigExporter::class)->export($this->fx['environment'])), true);
+    $entries = $exported['resources']['api']['storage_backups'];
+    expect($entries['app-data'])->toBe(['frequency' => 'daily', 'full_backup_frequency' => 'monthly'])
+        ->and(storageBackupsApply(storageBackupsApp(['storage_backups' => $entries]))->status->value)->toBe('applied')
+        ->and(ScheduledVolumeBackup::query()->sole()->full_backup_frequency)->toBe('monthly');
 
     $full = storageBackupsApp(['storage_backups' => ['app-data' => ['frequency' => 'daily', 'backup_mode' => 'incremental', 'full_backup_frequency' => 'every_run']]]);
     $revision = storageBackupsApply($full);

@@ -519,6 +519,18 @@ it('uses the first submitted remote storage as primary unless a primary is named
     $this->withHeaders($this->headers)->getJson($path)->assertJsonPath('s3_storage_uuid', $second->uuid);
 });
 
+it('uses the edited cadence when replacing a schedule read from the API', function (string $cadence) {
+    $path = "/api/v1/applications/{$this->application->uuid}/storages/{$this->volume->uuid}/backups";
+    $this->withHeaders($this->headers)->putJson($path, ['frequency' => 'daily'])->assertCreated();
+    $settings = $this->withHeaders($this->headers)->getJson($path)->assertOk()
+        ->assertJsonPath('full_backup_frequency', 'every_run')->collect()->except(['uuid', 'storage_uuid', 'storage_type'])->all();
+
+    $this->withHeaders($this->headers)->putJson($path, [...$settings, 'full_backup_frequency' => $cadence])
+        ->assertOk()->assertJsonPath('backup_mode', 'incremental')->assertJsonPath('full_backup_frequency', $cadence);
+    $this->withHeaders($this->headers)->putJson($path, [...$settings, 'backup_mode' => 'incremental', 'full_backup_frequency' => 'every_run'])
+        ->assertOk()->assertJsonPath('backup_mode', 'full')->assertJsonPath('full_backup_frequency', 'every_run');
+})->with(['weekly', 'monthly', 'once']);
+
 it('saves monthly local snapshots and can stream them to a validated remote storage', function () {
     $path = "/api/v1/applications/{$this->application->uuid}/storages/{$this->volume->uuid}/backups";
     $schedule = ['frequency' => 'daily', 'backup_mode' => 'incremental', 'full_backup_frequency' => 'monthly'];

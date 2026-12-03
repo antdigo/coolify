@@ -30,7 +30,7 @@
                     </div>
                     @if ($selectedExecution['local_snapshot'])
                         <x-status-badge label="Local repository" :status="$selectedExecution['local_status']"
-                            :type="$selectedExecution['local_status'] === 'Available' ? 'success' : 'neutral'" />
+                            :type="match ($selectedExecution['local_status']) { 'Available' => 'success', 'Partial' => 'warning', default => 'neutral' }" />
                     @endif
                     @if ($selectedExecution['destinations'])
                         <div class="flex flex-col gap-2">
@@ -98,7 +98,7 @@
                         $statusType = match ($execution['status_label']) {
                             'Success' => 'success',
                             'Failed' => 'error',
-                            'Running', 'Partial source', 'S3 warning' => 'warning',
+                            'Running', 'In progress', 'Partial source', 'Delivery warning', 'S3 warning' => 'warning',
                             default => 'neutral',
                         };
                     @endphp

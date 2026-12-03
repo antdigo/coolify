@@ -125,10 +125,8 @@ class VolumeBackups extends Component
     public function mount(): void
     {
         $this->authorize('view', $this->resource);
-        $this->backup = $this->storage->scheduledBackups()->first();
-        if ($this->backup?->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
-            $this->fullBackupFrequency = $this->backup->full_backup_frequency;
-        }
+        $this->backup = $this->storage->scheduledBackups()->with(['s3Storages', 's3'])->first();
+        $this->fullBackupFrequency = $this->backup?->fullBackupFrequency() ?? 'every_run';
         $this->availableS3Storages = $this->selectableS3Storages()->orderBy('name')->get();
         $server = $this->backup?->server() ?? data_get($this->resource, 'destination.server');
         $this->timezone = data_get($server, 'settings.server_timezone', 'Instance timezone');
@@ -474,6 +472,8 @@ class VolumeBackups extends Component
 
         return view('livewire.project.shared.storages.volume-backups', [
             'executions' => $executions ?? collect(),
+            'currentDestinationIds' => $this->section === 'executions' && $executions?->getCollection()->contains('backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL)
+                ? $this->backup->snapshotDestinationIds() : [],
             'latestExecution' => $this->backup?->executions()->first(),
             's3Downloads' => $this->s3BackupDownloadsEnabled(),
             'deleteScheduleCheckboxes' => [
