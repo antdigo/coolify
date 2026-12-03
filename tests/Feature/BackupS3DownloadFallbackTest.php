@@ -2,6 +2,7 @@
 
 use App\Models\Application;
 use App\Models\Environment;
+use App\Models\EnvironmentConfigLink;
 use App\Models\InstanceSettings;
 use App\Models\LocalPersistentVolume;
 use App\Models\Project;
@@ -181,3 +182,20 @@ it('forbids members and other teams from getting a presigned URL', function (str
 
     $this->get(route($route, $execution->id))->assertForbidden();
 })->with(['database', 'volume'])->with(['member', 'other team owner']);
+
+it('downloads the full archive of a volume managed by coolify.json', function () {
+    $application = $this->volumeBackup->targetResource();
+    $application->forceFill(['config_key' => 'my-app'])->save();
+    EnvironmentConfigLink::factory()->create(['environment_id' => $application->environment_id]);
+    $this->volumeExecution->s3Replicas()->create([
+        's3_storage_id' => $this->primaryS3->id, 's3_uploaded' => true,
+    ]);
+    signInForDownloadFallbackTest($this, $this->team);
+
+    expect(auth()->user()->can('manageBackups', $application))->toBeTrue();
+    assertPresignedBackupRedirect(
+        $this->get(route('download.volume-backup', $this->volumeExecution->id)),
+        $this->primaryS3,
+        $this->volumeExecution->filename,
+    );
+});

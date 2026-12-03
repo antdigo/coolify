@@ -66,9 +66,10 @@
                 @if ($selectedExecution['requires_archive_base'])
                     <div class="text-sm">
                         <span>Differential archive</span>
-                        @if ($selectedExecution['archive_base_url'])
+                        @if ($selectedExecution['archive_base_uuid'])
                             @can('manageBackups', $service)
-                                <a class="underline" href="{{ $selectedExecution['archive_base_url'] }}">Download full archive</a>
+                                <button type="button" class="underline" wire:click="downloadExecution('{{ $selectedExecution['archive_base_uuid'] }}')"
+                                    wire:loading.attr="disabled" wire:target="downloadExecution">Download full archive</button>
                             @endcan
                         @else
                             <span class="text-neutral-500 dark:text-fg-dim">Full archive unavailable</span>

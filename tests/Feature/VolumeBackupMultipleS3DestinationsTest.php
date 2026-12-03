@@ -232,6 +232,35 @@ it('waits for the full archive in a destination before retrying its differential
         ->and($missing->refresh()->message)->toContain('needs the full archive');
 });
 
+it('keeps the only streamed archive if the worker stops after recording its size', function () {
+    [$backup, $storage] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $storage->update(['endpoint' => 'https://8.8.8.8']);
+    $backup->syncS3Storages([$storage->id]);
+    $disk = fakeMultiDestinationS3Disks();
+    $client = fakeMultiDestinationS3Client();
+    $disk->shouldReceive('getClient')->andReturn($client);
+    $client->shouldReceive('listObjectsV2')->once()
+        ->withArgs(fn (array $request) => str_ends_with($request['Prefix'], '.tar.gz'))
+        ->andReturnUsing(fn (array $request) => new Result(['Contents' => [['Key' => $request['Prefix'], 'Size' => 128]]]));
+    fakeRemoteProcesses(['*mc pipe*' => '128', '*' => '']);
+    $interrupted = false;
+    Event::listen('eloquent.updated: '.ScheduledVolumeBackupExecution::class, function ($receipt) use (&$interrupted) {
+        if (! $interrupted && $receipt->wasChanged('size') && $receipt->size === 128) {
+            $interrupted = true;
+            throw new RuntimeException('Worker interrupted after persisting the archive size.');
+        }
+    });
+
+    try {
+        (new VolumeBackupJob($backup->fresh()))->handle();
+    } finally {
+        $disk->shouldNotHaveReceived('delete');
+    }
+
+    $entry = $backup->executions()->sole();
+    expect($interrupted)->toBeTrue()->and($entry->status)->toBe('success')->and($entry->s3_uploaded)->toBeTrue();
+});
+
 it('sends a checksum even when a streaming key cannot read the bucket lock configuration', function () {
     [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     $disk = fakeMultiDestinationS3Disks();

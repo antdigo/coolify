@@ -369,9 +369,15 @@ class VolumeBackups extends Component
         }
 
         try {
-            PruneVolumeBackups::clearRetiredArchiveState($retired, $this->backup->server());
+            $server = $this->backup->server();
+            $deleted = 0;
+            (clone $retired)->select('id')->reorder()->chunkById(100, function (Collection $batch) use ($retired, $server, &$deleted): void {
+                $selected = (clone $retired)->whereKey($batch->modelKeys());
+                PruneVolumeBackups::clearRetiredArchiveState($selected, $server);
+                $deleted += $selected->delete();
+            });
 
-            return $retired->delete();
+            return $deleted;
         } catch (Throwable $exception) {
             $this->dispatch('error', 'Could not clean up backup history: '.$exception->getMessage());
 

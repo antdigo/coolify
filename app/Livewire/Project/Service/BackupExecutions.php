@@ -270,8 +270,8 @@ class BackupExecutions extends Component
                 'message' => $execution->message,
                 'filename' => $execution->filename,
                 'requires_archive_base' => ! $isDatabase && $execution->archive_base_id !== null,
-                'archive_base_url' => ! $isDatabase && $execution->archiveBase?->isDownloadable()
-                    ? route('download.volume-backup', $execution->archive_base_id)
+                'archive_base_uuid' => ! $isDatabase && $execution->archiveBase?->isDownloadable()
+                    ? $execution->archiveBase->uuid
                     : null,
                 'download_url' => $execution->status === 'success' && $execution->isDownloadable()
                     ? route($isDatabase ? 'download.backup' : 'download.volume-backup', $execution->id)

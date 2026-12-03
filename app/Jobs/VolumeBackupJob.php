@@ -372,7 +372,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         } catch (Throwable $exception) {
             $failed = true;
             $recoveryError = $this->recoverIncompleteBackup($this->execution);
-            if ($streamToMultiple && $this->execution->hasLiveS3Copies()) {
+            if ($streamToS3 && $this->execution->hasLiveS3Copies()) {
                 $warning = $this->redact('Archive delivery was interrupted. Confirmed copies remain available. '.$exception->getMessage().$recoveryError);
                 $this->execution->update(['status' => 'success', 'message' => $warning]);
                 $failed = false;

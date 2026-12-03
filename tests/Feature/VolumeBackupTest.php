@@ -2971,3 +2971,31 @@ it('fails the volume archive only on fatal tar errors', function (int $tarExitCo
     'file changed as we read it' => [1, 0],
     'fatal error' => [2, 2],
 ]);
+
+it('preserves a backup that retires during manual history cleanup', function () {
+    InstanceSettings::unguarded(fn () => InstanceSettings::create(['id' => 0]));
+    $team = Team::factory()->create();
+    signInForVolumeBackups($this, $team);
+    [$application, $volume] = createVolumeBackupApplication($team);
+    $backup = $volume->scheduledBackups()->create(['team_id' => $team->id, 'frequency' => 'daily']);
+    $retired = $backup->executions()->create([
+        'status' => 'success', 'archive_period' => 'weekly-test',
+        'local_storage_deleted' => true,
+    ]);
+    $concurrent = $backup->executions()->create([
+        'status' => 'success', 'archive_period' => 'weekly-test',
+        'local_storage_deleted' => false,
+    ]);
+    fakeRemoteProcesses([
+        '*.streams/'.$retired->uuid.'/archive.snar*' => function () use ($concurrent) {
+            $concurrent->update(['local_storage_deleted' => true]);
+
+            return Process::result();
+        },
+    ]);
+
+    Livewire::test(VolumeBackups::class, ['storage' => $volume, 'resource' => $application])
+        ->call('cleanupDeleted')->assertDispatched('success');
+
+    expect($retired->fresh())->toBeNull()->and($concurrent->fresh())->not->toBeNull();
+});

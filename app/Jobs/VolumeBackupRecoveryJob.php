@@ -409,8 +409,9 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         foreach ($replicas as $replica) {
             try {
                 $path = $execution->archivePathForDeletion($replica);
-                if ($staged && $replica->s3 && $replica->object_path !== null) {
-                    $size = $replica->s3->backupObjectSize($replica->object_path);
+                // Native single-destination streaming records its size after the object has committed.
+                if ($staged && $replica->s3 && $path !== null && ($replica->object_path !== null || $execution->local_storage_deleted)) {
+                    $size = $replica->s3->backupObjectSize($path);
                     if ($size === $execution->size) {
                         $replica->update(['s3_uploaded' => true, 'message' => null]);
 

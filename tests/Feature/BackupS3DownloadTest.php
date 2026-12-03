@@ -316,3 +316,24 @@ it('builds host file commands that the non-root sudo parser keeps whole', functi
     expect(parseCommandsByLineForSudo(collect([$upload, $size]), $nonRoot))->toBe(['sudo '.$upload, 'sudo '.$size])
         ->and(fn () => FileDownloadStorageService::buildHostFileSizeCommand('/data/a;rm -rf /'))->toThrow(Exception::class);
 });
+
+it('uses the standard download action for the full archive in service history', function () {
+    fakeBackupFileSize(1024);
+    $serviceDatabase = ServiceDatabase::create([
+        'service_id' => $this->service->id, 'name' => 'service-db', 'image' => 'postgres:16-alpine', 'custom_type' => 'postgresql',
+    ]);
+    $volume = $serviceDatabase->persistentStorages()->create(['name' => 'archive-data', 'mount_path' => '/data']);
+    $backup = $volume->scheduledBackups()->create(['team_id' => $this->team->id, 'frequency' => 'daily']);
+    $base = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/volumes/test/base.tar.gz', 'archive_period' => 'weekly-test',
+    ]);
+    $dependent = $backup->executions()->create([
+        'status' => 'success', 'filename' => '/data/coolify/backups/volumes/test/dependent.tar.gz',
+        'archive_period' => 'weekly-test', 'archive_base_id' => $base->id,
+    ]);
+    $component = Livewire::test(ServiceBackupExecutions::class, ['service' => $this->service]);
+    $component->call('openExecution', $dependent->uuid)->assertSee('Download full archive')
+        ->assertSeeHtml('wire:click="downloadExecution(\''.e($base->uuid).'\')"')
+        ->call('downloadExecution', $base->uuid)->assertCount('pendingDownloads', 1);
+    Bus::assertDispatched(PrepareFileDownloadJob::class, fn ($job) => $job->path === $base->filename);
+});
