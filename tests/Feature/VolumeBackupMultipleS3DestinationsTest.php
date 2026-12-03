@@ -615,7 +615,7 @@ it('records a failed remote-only run when its queued settings would stage data o
         $primary->delete();
     }
 
-    $message = $switchToArchive ? 'incremental backup settings changed' : ScheduledVolumeBackup::MISSING_REMOTE_DESTINATION;
+    $message = $switchToArchive ? 'backup settings changed' : ScheduledVolumeBackup::MISSING_REMOTE_DESTINATION;
     expect(fn () => unserialize($queued)->handle())->toThrow(RuntimeException::class, $message);
     unserialize($queued)->failed(new RuntimeException('worker failed'));
 
@@ -626,6 +626,36 @@ it('records a failed remote-only run when its queued settings would stage data o
         ->and($entry->repository_path)->toBeNull()
         ->and($unrelated->fresh()->status)->toBe('running');
 })->with(['switched to a multi-destination tar archive' => [true], 'last destination removed' => [false]]);
+
+it('never runs an archive job as a snapshot after the queue reloads the schedule', function (bool $legacy) {
+    [$backup] = createMultiDestinationVolumeBackup();
+    $job = new VolumeBackupJob($backup);
+    if ($legacy) {
+        // Jobs queued before archives carried a receipt UUID have no archiveExecutionUuid in the payload.
+        $job->archiveExecutionUuid = null;
+    }
+    $payload = serialize($job);
+    $backup->update(['backup_mode' => 'incremental']);
+    $unrelated = $backup->executions()->create(['backup_mode' => 'full', 'status' => 'running']);
+    $runner = Mockery::mock(RunIncrementalVolumeBackup::class);
+    $runner->shouldNotReceive('initialize', 'capture');
+    app()->instance(RunIncrementalVolumeBackup::class, $runner);
+
+    $worker = unserialize($payload);
+    expect($worker->backup->backup_mode)->toBe('incremental')
+        ->and(fn () => $worker->handle())->toThrow(RuntimeException::class, 'backup settings changed');
+    unserialize($payload)->failed(new RuntimeException('worker failed'));
+
+    $receipt = $backup->executions()->whereKeyNot($unrelated->id)->sole();
+    expect($receipt->backup_mode)->toBe('full')
+        ->and($receipt->status)->toBe('failed')
+        ->and($receipt->repository_path)->toBeNull()
+        ->and($receipt->filename)->toBeNull()
+        ->and($unrelated->fresh()->status)->toBe('running');
+    if (! $legacy) {
+        expect($receipt->uuid)->toBe($job->archiveExecutionUuid);
+    }
+})->with(['new archive job' => false, 'legacy archive job' => true]);
 
 it('counts archives and snapshots together at each destination when switching formats', function () {
     [$backup, $first, $second] = createMultiDestinationVolumeBackup([
@@ -756,8 +786,9 @@ it('keeps a local snapshot past retention until its failed mirror can be retried
         ->and($entry->canRetryDelivery())->toBeTrue()
         ->and($entry->local_storage_deleted)->toBeFalse();
 
-    $backup->update(['disable_local_backup' => true]);
-    (new VolumeBackupJob($backup->fresh(), null, $entry->id))->handle();
+    $delivery = serialize(new VolumeBackupJob($backup, null, $entry->id));
+    $backup->update(['backup_mode' => ScheduledVolumeBackup::MODE_FULL, 'disable_local_backup' => true]);
+    unserialize($delivery)->handle();
 
     expect($entry->fresh()->canRetryDelivery())->toBeFalse()
         ->and($entry->s3Replicas()->sole()->snapshot_id)->toBe($first)

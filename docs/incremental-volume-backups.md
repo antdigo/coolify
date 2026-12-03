@@ -15,7 +15,7 @@ Choose destinations as for other backups. Local-only schedules write to the serv
 
 Removing the last destination of a remote-only incremental schedule pauses it. To run it again, select a destination or explicitly enable local backups. Removing a failed destination also releases the primary snapshot for normal retention. Copies already delivered to that destination keep their recorded history.
 
-A mirror needs list, read and write access within the repository prefix. Coolify also needs delete access to enforce retention there. For mirrors managed by an object lifecycle, set the remote count and age limits to zero and choose a repository period shorter than the object lifetime. These remote limits apply to all remote destinations on the schedule.
+A mirror needs list, read and write access within the repository prefix. Coolify also needs delete access to enforce retention there. Set the remote count and age limits to zero to leave retention to the storage provider. These limits apply to all remote destinations on the schedule.
 
 The helper mounts the source read-only. Keeping containers running allows files to change during a capture. Coolify flags a snapshot if restic reports unreadable files. Use a separate database backup for live database consistency.
 
@@ -45,6 +45,8 @@ restic --no-lock dump "$SNAPSHOT_ID" /volume/path/to/file > "$RESTORED_FILE"
 unset RESTIC_PASSWORD
 ```
 
-Restore into an empty directory outside the running application's mount. The captured files are under `volume/` inside the restore directory. An external object-age policy can delete shared packs or repository metadata while newer snapshots still reference them. Keep every object for as long as its repository must remain recoverable. Independent weekly or monthly repositories bound the affected period.
+Restore into an empty directory outside the running application's mount. The captured files are under `volume/` inside the restore directory.
+
+An object-age policy can expire the repository config or shared data while a newer snapshot still references them. To guarantee a recovery window, retire the entire closed repository together or keep objects for at least the repository period plus the desired recovery window. With weekly repositories and a 30-day object lifetime, allow for about 23 days of recoverable history. The oldest week can expire in pieces. Coolify retains its delivery receipts when the provider expires objects.
 
 Administrators can override the pinned helper images through `RESTIC_BACKUP_IMAGE` and `RCLONE_IMAGE`.

@@ -368,7 +368,7 @@ it('shows each incremental snapshot ID and queues delivery retry only for a comp
         'repository_path' => 'volume-backups/stable-repository',
         's3_uploaded' => false,
     ]);
-    $execution->s3Replicas()->create(['s3_storage_id' => $this->firstStorage->id, 's3_uploaded' => true, 'snapshot_id' => str_repeat('b', 64)]);
+    $primaryReceipt = $execution->s3Replicas()->create(['s3_storage_id' => $this->firstStorage->id, 's3_uploaded' => true, 'snapshot_id' => str_repeat('b', 64)]);
     $execution->s3Replicas()->create(['s3_storage_id' => $this->secondStorage->id, 's3_uploaded' => false]);
 
     $component = Livewire::test(VolumeBackups::class, ['storage' => $this->volume, 'resource' => $this->application, 'section' => 'executions'])
@@ -384,6 +384,9 @@ it('shows each incremental snapshot ID and queues delivery retry only for a comp
     expect($execution->fresh())->not->toBeNull();
 
     $execution->update(['status' => 'success', 'source_incomplete' => false]);
+    $component->call('retryDelivery', $execution->id)->assertDispatched('error');
+    Bus::assertNotDispatched(VolumeBackupJob::class);
+    $primaryReceipt->update(['snapshot_id' => $execution->snapshot_id]);
     $component->call('retryDelivery', $execution->id)->assertDispatched('success');
     Bus::assertDispatched(VolumeBackupJob::class, fn ($job) => $job->backup->is($backup) && $job->retryExecutionId === $execution->id);
 

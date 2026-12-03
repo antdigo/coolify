@@ -156,9 +156,10 @@ it('redacts the S3 key and secret from a failed volume backup', function () {
         'save_s3' => true,
         'frequency' => '0 0 * * *',
     ]);
-    $execution = $backup->executions()->create(['s3_storage_id' => $this->s3->id]);
+    $job = new VolumeBackupJob($backup);
+    $execution = $backup->executions()->create(['uuid' => $job->archiveExecutionUuid, 's3_storage_id' => $this->s3->id]);
 
-    (new VolumeBackupJob($backup))->failed(new RuntimeException('mc: upload failed with secret redaction-s3-secret-value'));
+    $job->failed(new RuntimeException('mc: upload failed with secret redaction-s3-secret-value'));
 
     expect($execution->fresh()->message)->toContain('mc: upload failed')
         ->and($execution->fresh()->message)->not->toContain('redaction-s3-secret-value');

@@ -361,17 +361,20 @@ class RunIncrementalVolumeBackup
                 $endpoints[] = (string) $uri->withHost($storage->bucket.'.'.$uri->getHost());
             }
             foreach ($endpoints as $url) {
-                $ip = SafeWebhookUrl::pinnedAddress($url, $storage->storageType()->endpointSchemes(), $storage->trustedInternalHosts());
+                $ips = SafeWebhookUrl::pinnedAddresses($url, $storage->storageType()->endpointSchemes(), $storage->trustedInternalHosts());
                 $host = strtolower(trim((string) parse_url($url, PHP_URL_HOST), '[]'));
-                if (! filter_var($host, FILTER_VALIDATE_IP)) {
-                    $hosts[$host] = $ip;
+                if (filter_var($host, FILTER_VALIDATE_IP)) {
+                    continue;
+                }
+                foreach ($ips as $ip) {
+                    $hosts[] = $host.'='.$ip;
                 }
             }
         }
 
         $options = '';
-        foreach ($hosts as $host => $ip) {
-            $options .= ' --add-host '.escapeshellarg($host.'='.$ip);
+        foreach (array_unique($hosts) as $mapping) {
+            $options .= ' --add-host '.escapeshellarg($mapping);
         }
 
         return $options;
@@ -394,6 +397,8 @@ class RunIncrementalVolumeBackup
         $sudo = $server->isNonRoot() ? 'sudo ' : '';
         $repo = escapeshellarg($repository);
         $root = escapeshellarg(backup_dir());
+        $hostPath = devHostDockerPath($server, $repository);
+        $daemonRepo = escapeshellarg($hostPath);
         $check = '';
         if ($source !== null) {
             if (str_starts_with($source, '/')) {
@@ -409,7 +414,11 @@ class RunIncrementalVolumeBackup
             $check .= <<<'SH'
 
                 [ -n "$source_path" ]
-                case "$source_path" in /*) case "$repo/" in "${source_path%/}/"*) exit 1 ;; esac ;; esac
+                case "$source_path" in /*)
+                    for path in "$repo" "$daemon_repo"; do
+                        case "$path/" in "${source_path%/}/"*) exit 1 ;; esac
+                    done
+                esac
                 SH;
         }
         $finish = $create ? 'umask 077; mkdir -p "$repo"' : 'test -d "$repo"';
@@ -445,6 +454,7 @@ class RunIncrementalVolumeBackup
         $script = <<<SH
             set -eu
             repo={$repo}
+            daemon_repo={$daemonRepo}
             source_path=''
             {$check}
             ancestor="\$repo"
@@ -472,8 +482,6 @@ class RunIncrementalVolumeBackup
             fi
             {$finish}
             SH;
-
-        $hostPath = devHostDockerPath($server, $repository);
 
         return [
             ' --mount '.escapeshellarg("type=bind,source={$hostPath},target=/repository".($readOnly ? ',readonly' : '')),

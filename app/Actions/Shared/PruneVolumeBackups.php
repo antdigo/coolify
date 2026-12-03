@@ -25,6 +25,11 @@ class PruneVolumeBackups
         $retainLocal = $deleteLocal || $backup->retention_amount_locally > 0 || $backup->retention_days_locally > 0;
         $retainRemote = $deleteRemote || $backup->retention_amount_s3 > 0 || $backup->retention_days_s3 > 0;
         $executions = $backup->executions()->where('backup_mode', ScheduledVolumeBackup::MODE_INCREMENTAL);
+        if ($deleteRemote) {
+            // Older releases kept cleanup pending after the operator removed the storage and its credentials.
+            VolumeBackupS3Replica::query()->whereNull('s3_storage_id')->where('s3_storage_deleted', true)->where('prune_pending', true)
+                ->whereIn('execution_id', (clone $executions)->select('id')->reorder())->update(['prune_pending' => false]);
+        }
         if ($executionId !== null) {
             // Include sibling receipts referencing the same snapshot in this repository.
             $path = (clone $executions)->whereKey($executionId)->value('repository_path');

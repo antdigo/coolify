@@ -47,6 +47,8 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
     public ?string $incrementalExecutionUuid = null;
 
+    public ?string $archiveExecutionUuid = null;
+
     private bool $remoteOnly = false;
 
     private ?ScheduledVolumeBackupExecution $execution = null;
@@ -57,6 +59,8 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         if ($retryExecutionId === null && $backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL) {
             $this->remoteOnly = $backup->isRemoteOnlySnapshot();
             $this->incrementalExecutionUuid = new_public_id();
+        } elseif ($retryExecutionId === null) {
+            $this->archiveExecutionUuid = new_public_id();
         }
         $this->onQueue(crons_queue());
         $this->timeout = $backup->timeout ?? ScheduledVolumeBackup::DEFAULT_TIMEOUT;
@@ -101,13 +105,16 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             throw new \RuntimeException('The storage backup resource, team, or server no longer exists.');
         }
 
+        // Archive payloads queued before captures had a UUID also have no incremental marker.
+        $queuedIncremental = $this->incrementalExecutionUuid !== null;
+        $modeChanged = $queuedIncremental !== ($this->backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL);
         $wouldWriteLocally = $this->remoteOnly && (! $this->backup->save_s3 || ! $this->backup->disable_local_backup);
-        $missingDestination = $this->incrementalExecutionUuid !== null && $this->backup->missingRemoteDestination();
-        if ($this->incrementalExecutionUuid !== null && ($missingDestination || $wouldWriteLocally || $this->backup->backup_mode !== ScheduledVolumeBackup::MODE_INCREMENTAL)) {
-            $message = $missingDestination ? ScheduledVolumeBackup::MISSING_REMOTE_DESTINATION : 'The incremental backup settings changed after this run was queued.';
+        $missingDestination = $queuedIncremental && $this->backup->missingRemoteDestination();
+        if ($this->retryExecutionId === null && ($modeChanged || $missingDestination || $wouldWriteLocally)) {
+            $message = $missingDestination ? ScheduledVolumeBackup::MISSING_REMOTE_DESTINATION : 'The backup settings changed after this run was queued.';
             $this->backup->executions()->create([
-                'uuid' => $this->incrementalExecutionUuid,
-                'backup_mode' => ScheduledVolumeBackup::MODE_INCREMENTAL,
+                'uuid' => $this->incrementalExecutionUuid ?? $this->archiveExecutionUuid,
+                'backup_mode' => $queuedIncremental ? ScheduledVolumeBackup::MODE_INCREMENTAL : ScheduledVolumeBackup::MODE_FULL,
                 'local_storage_deleted' => true,
                 'status' => 'failed', 'message' => $message, 'finished_at' => now(),
             ]);
@@ -118,13 +125,14 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
         $backupDirectory = backup_dir().'/volumes/'.str($team->name)->slug().'-'.$team->id.'/'.$target->uuid;
         $destinations = $this->backup->save_s3 ? $this->backup->selectedS3Storages() : collect();
-        if ($this->backup->backup_mode === ScheduledVolumeBackup::MODE_INCREMENTAL || $this->retryExecutionId !== null) {
+        if ($queuedIncremental || $this->retryExecutionId !== null) {
             $this->handleIncremental($server, $team, $backupDirectory, $destinations);
 
             return;
         }
 
         $this->execution = $this->backup->executions()->create([
+            'uuid' => $this->archiveExecutionUuid,
             's3_storage_id' => $destinations->first()?->id,
         ]);
         foreach ($destinations as $s3) {
@@ -542,10 +550,15 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             return;
         }
 
+        $receiptUuid = $this->incrementalExecutionUuid ?? $this->archiveExecutionUuid;
         $execution = $this->execution ?? $this->backup->executions()
             ->where('status', 'running')
-            ->when($this->incrementalExecutionUuid !== null, fn ($query) => $query->where('uuid', $this->incrementalExecutionUuid))
+            ->when($receiptUuid !== null, fn ($query) => $query->where('uuid', $receiptUuid))
             ->when($this->retryExecutionId !== null, fn ($query) => $query->whereKey($this->retryExecutionId))
+            // Legacy archive jobs have no receipt UUID. Recover an archive only while the schedule still runs archives.
+            ->when($receiptUuid === null && $this->retryExecutionId === null, fn ($query) => $query
+                ->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)
+                ->whereHas('scheduledVolumeBackup', fn ($query) => $query->where('backup_mode', ScheduledVolumeBackup::MODE_FULL)))
             ->latest('id')->first();
 
         if ($execution) {

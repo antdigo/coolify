@@ -1708,7 +1708,7 @@ it('deletes disabled volume backup archives before deleting their application', 
         && str_contains(remoteProcessScript($process), 'application-delete.tar.gz'));
 });
 
-it('marks a running execution failed even when the job instance lost its execution state', function () {
+it('marks a running execution failed even when the job instance lost its execution state', function (bool $legacy) {
     Process::fake();
     $team = Team::factory()->create();
     [$application, $volume] = createVolumeBackupApplication($team);
@@ -1716,21 +1716,28 @@ it('marks a running execution failed even when the job instance lost its executi
         'team_id' => $team->id,
         'frequency' => 'daily',
     ]);
+    $job = new VolumeBackupJob($backup);
+    if ($legacy) {
+        $job->archiveExecutionUuid = null;
+    }
     $execution = ScheduledVolumeBackupExecution::create([
+        'uuid' => $job->archiveExecutionUuid,
         'scheduled_volume_backup_id' => $backup->id,
         'status' => 'running',
         'filename' => '/data/coolify/backups/volumes/test/timed-out.tar.gz',
     ]);
 
-    (new VolumeBackupJob($backup))->failed(new RuntimeException('Worker timed out'));
+    $other = $backup->executions()->create(['backup_mode' => 'incremental', 'status' => 'running']);
+    unserialize(serialize($job))->failed(new RuntimeException('Worker timed out'));
 
-    expect($execution->fresh()->status)->toBe('failed')
+    expect($other->fresh()->status)->toBe('running')
+        ->and($execution->fresh()->status)->toBe('failed')
         ->and($execution->fresh()->message)->toBe('Worker timed out')
         ->and($execution->fresh()->finished_at)->not->toBeNull()
         ->and($execution->fresh()->filename)->toBeNull();
     Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'rm -f')
         && str_contains(remoteProcessScript($process), 'timed-out.tar.gz'));
-});
+})->with(['archive with a receipt UUID' => false, 'legacy archive' => true]);
 
 it('archives a named volume using the server compression CPU percentage', function (int $compressionCpuPercentage) {
     config(['broadcasting.default' => 'null']);
@@ -2389,7 +2396,9 @@ it('retries container recovery when a timed out backup left a container stopped'
         'team_id' => $team->id,
         'frequency' => 'daily',
     ]);
+    $job = new VolumeBackupJob($backup);
     $execution = ScheduledVolumeBackupExecution::create([
+        'uuid' => $job->archiveExecutionUuid,
         'scheduled_volume_backup_id' => $backup->id,
         'status' => 'running',
         'stop_recovery_pending' => true,
@@ -2399,7 +2408,7 @@ it('retries container recovery when a timed out backup left a container stopped'
         '*docker start*' => Process::result(errorOutput: 'daemon unavailable', exitCode: 1),
     ]);
 
-    (new VolumeBackupJob($backup))->failed(new RuntimeException('Worker timed out'));
+    unserialize(serialize($job))->failed(new RuntimeException('Worker timed out'));
 
     expect($execution->fresh()->status)->toBe('failed')
         ->and($execution->fresh()->message)->toContain('Container recovery failed')
@@ -2559,7 +2568,9 @@ it('keeps the S3 key tracked when interrupted upload cleanup must be retried', f
         'frequency' => 'daily',
         'save_s3' => true,
     ]);
+    $job = new VolumeBackupJob($backup);
     $execution = ScheduledVolumeBackupExecution::create([
+        'uuid' => $job->archiveExecutionUuid,
         'scheduled_volume_backup_id' => $backup->id,
         's3_storage_id' => $s3Storage->id,
         'status' => 'running',
@@ -2571,7 +2582,7 @@ it('keeps the S3 key tracked when interrupted upload cleanup must be retried', f
     $disk->shouldReceive('delete')->once()->andReturnFalse();
     Storage::shouldReceive('build')->once()->andReturn($disk);
 
-    (new VolumeBackupJob($backup))->failed(new RuntimeException('Worker timed out'));
+    unserialize(serialize($job))->failed(new RuntimeException('Worker timed out'));
 
     expect($execution->fresh()->filename)->toBe('/data/coolify/backups/volumes/test/interrupted.tar.gz')
         ->and($execution->fresh()->s3_cleanup_pending)->toBeTrue();

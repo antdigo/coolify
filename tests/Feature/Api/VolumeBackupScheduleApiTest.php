@@ -1,5 +1,6 @@
 <?php
 
+use App\Actions\Shared\RunIncrementalVolumeBackup;
 use App\Jobs\VolumeBackupJob;
 use App\Models\Application;
 use App\Models\Environment;
@@ -557,4 +558,33 @@ it('requires a new destination or an explicit local schedule when the last remot
         ->assertOk()->assertJsonPath('disable_local_backup', false);
     $this->withHeaders($this->headers)->postJson($path.'/run')->assertOk();
     Bus::assertDispatched(VolumeBackupJob::class);
+});
+
+it('can delete a schedule after a storage with unfinished snapshot cleanup is removed', function () {
+    $path = "/api/v1/applications/{$this->application->uuid}/storages/{$this->volume->uuid}/backups";
+    $this->withHeaders($this->headers)->putJson($path, [
+        'frequency' => 'daily', 'backup_mode' => 'incremental', 'save_s3' => true,
+        'disable_local_backup' => true, 's3_storage_uuid' => $this->s3Storage->uuid,
+    ])->assertCreated();
+    $backup = $this->volume->scheduledBackups()->sole();
+    $repository = RunIncrementalVolumeBackup::repositoryPath(
+        backup_dir().'/volumes/team-1/target', $backup->uuid, $this->s3Storage->uuid, $backup->resticPassword(), null,
+    );
+    $receipts = [];
+    foreach ([false, true] as $alreadyForgotten) {
+        $execution = $backup->executions()->create([
+            'backup_mode' => 'incremental', 'status' => 'failed', 'local_storage_deleted' => true, 'repository_path' => $repository,
+        ]);
+        $receipts[] = $execution->s3Replicas()->create([
+            's3_storage_id' => $this->s3Storage->id, 's3_storage_deleted' => $alreadyForgotten, 'prune_pending' => true,
+        ]);
+    }
+    $this->s3Storage->delete();
+    foreach ($receipts as $receipt) {
+        expect($receipt->refresh()->s3_storage_id)->toBeNull()->and($receipt->prune_pending)->toBeFalse();
+    }
+    // Older releases could leave a detached receipt pending.
+    $receipts[0]->update(['prune_pending' => true]);
+    config(['constants.coolify.restic_backup_password' => str_repeat('r', 64)]);
+    $this->withHeaders($this->headers)->deleteJson($path)->assertOk();
 });

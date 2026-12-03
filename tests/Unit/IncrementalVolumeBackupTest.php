@@ -191,6 +191,20 @@ it('uses the saved virtual-hosted addressing style on native S3', function () {
         && str_contains($process->input, 'RESTIC_REPOSITORY=s3:https://storage.example/'));
 });
 
+it('passes every validated IPv4 and IPv6 address once for a shared storage hostname', function () {
+    $server = incrementalRunnerServer();
+    SafeWebhookUrl::resolveHostsUsing(fn () => ['2001:4860:4860::8888', '8.8.8.8', '8.8.8.8', '8.8.4.4']);
+    $source = new S3Storage(['endpoint' => 'https://storage.example', 'bucket' => 'source', 'key' => 'backup', 'secret' => 'private']);
+    $destination = new S3Storage(['endpoint' => 'https://storage.example', 'bucket' => 'mirror', 'key' => 'backup', 'secret' => 'private']);
+    Process::fake();
+    (new RunIncrementalVolumeBackup)->copy($server, $source, $destination, incrementalRunnerPath(), 'helper', time() + 60, str_repeat('b', 64), 'password');
+
+    Process::assertRan(fn (PendingProcess $process) => substr_count($process->command, 'storage.example=2001:4860:4860::8888') === 1
+        && substr_count($process->command, 'storage.example=8.8.8.8') === 1
+        && substr_count($process->command, 'storage.example=8.8.4.4') === 1
+        && substr_count($process->input, 'ENDPOINT=https://storage.example') === 2);
+});
+
 it('requires a permitted IP for the S3 bucket hostname before remote maintenance', function () {
     $server = incrementalRunnerServer();
     SafeWebhookUrl::resolveHostsUsing(fn (string $host) => $host === 'storage.example' ? ['8.8.8.8'] : ['10.0.0.4']);
@@ -228,10 +242,11 @@ it('mounts a development bind path containing Docker CSV and POSIX punctuation',
 });
 
 it('allows a symlinked backup root and rejects source overlap or a symlink below the root before creating a repository', function () {
-    $fixture = Storage::fake('repository-preflight');
+    $fixture = Storage::fake('repository-preflight-'.getmypid());
     $temp = $fixture->path('');
     $fixture->makeDirectory('store/backups');
     $fixture->makeDirectory('source');
+    $fixture->makeDirectory('other');
     symlink($temp.'store/backups', $temp.'root');
     $server = new Server(['user' => 'root']);
     $preflight = new ReflectionMethod(RunIncrementalVolumeBackup::class, 'localRepository');
@@ -243,7 +258,7 @@ it('allows a symlinked backup root and rejects source overlap or a symlink below
 
     expect($run($temp.'store'))->not->toBe(0);
     $fixture->assertMissing('store/backups/volumes');
-    symlink($temp.'source', $temp.'store/backups/volumes');
+    symlink($temp.'other', $temp.'store/backups/volumes');
     expect($run($temp.'source'))->not->toBe(0);
     unlink($temp.'store/backups/volumes');
     expect($run($temp.'source'))->toBe(0);

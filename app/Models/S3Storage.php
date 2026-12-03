@@ -203,6 +203,9 @@ class S3Storage extends BaseModel
                     });
             }
 
+            VolumeBackupS3Replica::query()->where('s3_storage_id', $this->id)
+                ->where('prune_pending', true)->update(['prune_pending' => false]);
+
             ScheduledVolumeBackupExecution::query()
                 ->where('s3_cleanup_pending', true)
                 ->whereHas('s3Replicas', fn (Builder $query) => $query->where('s3_storage_id', $this->id))

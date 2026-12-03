@@ -259,9 +259,19 @@ class SafeWebhookUrl implements ValidationRule
      */
     public static function pinnedAddress(string $url, array $schemes, array $trustedInternalHosts = []): string
     {
+        return self::preferredIp(self::pinnedAddresses($url, $schemes, $trustedInternalHosts));
+    }
+
+    /**
+     * @param  array<int, string>  $schemes
+     * @param  array<int, string>  $trustedInternalHosts
+     * @return non-empty-array<int, string>
+     */
+    public static function pinnedAddresses(string $url, array $schemes, array $trustedInternalHosts = []): array
+    {
         $target = self::resolveUrlForRequest($url, $trustedInternalHosts, schemes: $schemes);
 
-        return $target['ips'] === [] ? $target['host'] : self::preferredIp($target['ips']);
+        return $target['ips'] ?: [$target['host']];
     }
 
     /**
