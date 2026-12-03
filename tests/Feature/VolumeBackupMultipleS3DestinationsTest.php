@@ -762,7 +762,7 @@ it('clears the worker error after S3 delivery and a later container restart', fu
     ])->assertSee('Success')->assertDontSee('Worker stopped before the object was visible.');
 })->with(['first check confirms S3' => [true], 'later check confirms S3' => [false]]);
 
-it('review crash probe reconciles history even when the worker is interrupted as the last recovery flag clears', function () {
+it('reconciles history even when the worker is interrupted as the last recovery flag clears', function () {
     [$backup, $source, $target] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
     $stale = 'Storage upload failed: awaiting confirmation.';
     $entry = $backup->executions()->create([
@@ -962,7 +962,7 @@ it('recovers a streamed object committed before the worker saved its database re
     ]);
     $live = $execution->s3Replicas()->create(['s3_storage_id' => $first->id, 'object_path' => '/data/coolify/backups/recover-1.tar.gz']);
     $missing = $execution->s3Replicas()->create(['s3_storage_id' => $second->id, 'object_path' => '/data/coolify/backups/recover-2.tar.gz']);
-    fakeRemoteProcesses(['*cat */result*' => 'size=128', '*' => '']);
+    fakeRemoteProcesses(['*cat */result*' => "size=128\ncaptured_at=100\nchecked_at=705", '*' => '']);
     $sshDisk = Storage::fake('ssh-keys');
     Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
     foreach ([$live, $missing] as $copy) {
