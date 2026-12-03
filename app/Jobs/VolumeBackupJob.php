@@ -153,15 +153,13 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             && $captureDestinations->every($this->supportsS3Streaming(...));
         $streamToMultiple = $streamToS3 && ($this->differentialArchive || $captureDestinations->count() > 1);
         $archiveName = str($this->backup->targetType())->lower().'-'.str($this->backup->targetName())->slug().'-'.Carbon::now()->timestamp;
-        if ($streamToMultiple || $period !== null) {
-            $archiveName .= '-'.$this->execution->uuid;
-        }
+        $uniqueArchiveName = $archiveName.'-'.$this->execution->uuid;
         if ($base) {
-            $archiveName .= '-from-'.$base->uuid;
+            $uniqueArchiveName .= '-from-'.$base->uuid;
         }
-        $backupLocation = $backupDirectory.'/'.$archiveName.'.tar.gz';
-        $this->execution->update(['filename' => $backupLocation]);
-        $streamPaths = [];
+        $backupLocation = $backupDirectory.'/'.($streamToMultiple || $period !== null ? $uniqueArchiveName : $archiveName).'.tar.gz';
+        $this->execution->update(['filename' => $backupLocation, 'archive_streamed' => $streamToMultiple]);
+        $replicaPaths = [];
         foreach ($destinations as $s3) {
             $replica = ['s3_storage_id' => $s3->id];
             if (! $captureDestinations->contains('id', $s3->id)) {
@@ -172,10 +170,10 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                         ? 'The full archive is required at this destination before a differential backup can be stored.'
                         : 'This destination does not support direct archive streaming.',
                 ];
-            } elseif ($streamToMultiple) {
+            } elseif ($streamToMultiple || $captureDestinations->count() > 1) {
                 // Storage aliases may address the same bucket, so each copy needs its own key.
-                $streamPaths[$s3->id] = $backupDirectory.'/'.$archiveName.'-'.$s3->id.'.tar.gz';
-                $replica['object_path'] = $streamPaths[$s3->id];
+                $replicaPaths[$s3->id] = $backupDirectory.'/'.$uniqueArchiveName.'-'.$s3->id.'.tar.gz';
+                $replica['object_path'] = $replicaPaths[$s3->id];
             }
             $this->execution->s3Replicas()->create($replica);
         }
@@ -209,7 +207,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                         $this->execution->update(['s3_cleanup_pending' => true]);
                         $this->startStreamHelper($verifySourceCommand, $source, $containerName, $image, $server,
                             expiresIn: max(1, $deadline - time() + 10), stateDirectory: $stateDirectory);
-                        $archiveCommand = $this->streamToMultipleS3Command($captureDestinations, $archiveScript, $streamPaths, $containerName, $image, $server, $deadline, '/archive-state/result');
+                        $archiveCommand = $this->streamToMultipleS3Command($captureDestinations, $archiveScript, $replicaPaths, $containerName, $image, $server, $deadline, '/archive-state/result');
                     } else {
                         $streamS3 = $destinations->first();
                         $streamS3->testConnection(shouldSave: true, backupPrefix: $backupDirectory);
@@ -294,7 +292,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 $warning = 'Storage upload failed: The selected backup storage no longer exists.';
             } elseif ($this->backup->save_s3) {
                 $this->execution->update(['s3_cleanup_pending' => true]);
-                $uploadErrors = $this->uploadToDestinations($backupLocation, $size, $backupDirectory, $server);
+                $uploadErrors = $this->uploadToDestinations($backupLocation, $size, $server);
                 $s3Uploaded = $uploadErrors === [];
             }
 
@@ -677,8 +675,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
 
             $successfulArchive = $execution->backup_mode === ScheduledVolumeBackup::MODE_FULL
                 && ! $execution->stop_recovery_pending && $execution->hasLiveS3Copies();
-            $recoveredArchive = $successfulArchive
-                && $execution->s3Replicas()->whereNotNull('object_path')->where('s3_uploaded', true)->where('s3_storage_deleted', false)->exists();
+            $recoveredArchive = $successfulArchive && $execution->usesArchiveStreamReceipt();
             $execution->update([
                 'status' => ($execution->hasUsablePrimarySnapshot() || $successfulArchive) ? 'success' : 'failed',
                 'message' => $this->redact($failureMessage.$recoveryError),
@@ -828,7 +825,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
      *
      * @return array<int, string> One error message per failed destination.
      */
-    private function uploadToDestinations(string $backupLocation, int $size, string $backupDirectory, Server $server): array
+    private function uploadToDestinations(string $backupLocation, int $size, Server $server): array
     {
         $errors = [];
 
@@ -845,7 +842,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                     throw new \RuntimeException('The selected backup storage no longer exists.');
                 }
 
-                $this->uploadToS3($replica->s3, $backupLocation, $size, $backupDirectory, $server);
+                $this->uploadToS3($replica->s3, $backupLocation, $size, $replica->object_path ?? $backupLocation, $server);
                 $replica->update(['s3_uploaded' => true, 'message' => null]);
             } catch (Throwable $exception) {
                 $message = $this->redact($exception->getMessage());
@@ -859,15 +856,15 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         return $errors;
     }
 
-    private function uploadToS3(S3Storage $s3, string $backupLocation, int $size, string $backupDirectory, Server $server): void
+    private function uploadToS3(S3Storage $s3, string $backupLocation, int $size, string $remotePath, Server $server): void
     {
-        $s3->testConnection(shouldSave: true, backupPrefix: $backupDirectory);
+        $s3->testConnection(shouldSave: true, backupPrefix: dirname($remotePath));
         $containerName = 'volume-upload-'.$this->execution->uuid;
         if (! $s3->isS3()) {
             $transfer = new RcloneTransfer($s3, $server, $containerName);
             try {
                 $transfer->start([$backupLocation => $backupLocation], timeout: $this->timeout);
-                $transfer->upload($backupLocation, $backupLocation, $this->timeout);
+                $transfer->upload($backupLocation, $remotePath, $this->timeout);
             } finally {
                 instant_remote_process([$transfer->removeCommand()], $server, throwError: false, disableMultiplexing: true);
             }
@@ -882,7 +879,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 'docker run -d --name '.escapeshellarg($containerName).' --rm '.$s3->minioClientEnvOptions().' '
                     .dockerReadOnlyFileMountOption($backupLocation, $backupLocation).' '.escapeshellarg($image),
             ], $server, timeout: $this->timeout, disableMultiplexing: true);
-            $key = ltrim($backupDirectory, '/').'/'.basename($backupLocation);
+            $key = ltrim($remotePath, '/');
             $isUploaded = fn (): bool => false;
             if ($s3->usesCurlTransfer()) {
                 $curlUploadCommand = $s3->prepareCurlUpload($server, $containerName, $backupLocation, $key);
@@ -891,7 +888,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 $resolveOptions = $s3->minioClientResolveOptions($server, $image);
                 $this->setMinioClientAlias($server, $containerName, $s3, $resolveOptions);
                 $uploadCommand = fn (string $checksumOption): string => 'docker exec '.S3Storage::minioClientPartSizeOption($size).' '.escapeshellarg($containerName)
-                    .' mc cp'.$resolveOptions.$checksumOption.' '.escapeshellarg($backupLocation).' '.escapeshellarg('temporary/'.$s3->bucket.$backupDirectory.'/');
+                    .' mc cp'.$resolveOptions.$checksumOption.' '.escapeshellarg($backupLocation).' '.escapeshellarg('temporary/'.$s3->bucket.'/'.$key);
                 $isUploaded = fn (): bool => $s3->minioClientObjectHasSize($server, $containerName, $key, $size, $resolveOptions);
             }
             S3Storage::retryMinioClientUpload(

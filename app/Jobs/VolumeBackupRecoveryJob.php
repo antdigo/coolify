@@ -313,7 +313,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
             ->where(fn ($query) => $query->whereNull('s3_uploaded')->orWhere('s3_uploaded', false))
             ->get();
 
-        if ($execution->s3Replicas()->whereNotNull('object_path')->exists()) {
+        if ($execution->usesArchiveStreamReceipt()) {
             self::recoverStreamedArchive($execution, $replicas);
 
             return;
@@ -333,7 +333,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         foreach ($replicas as $replica) {
             try {
                 if ($replica->s3) {
-                    deleteBackupsS3($execution->filename, $replica->s3);
+                    deleteBackupsS3($replica->object_path ?? $execution->filename, $replica->s3);
                 }
                 $replica->update(['s3_storage_deleted' => true]);
             } catch (Throwable $exception) {

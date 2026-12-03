@@ -80,8 +80,9 @@ trait HasS3Replicas
             ->sortByDesc(fn ($replica): bool => $replica->s3_storage_id === $primaryStorageId);
 
         foreach ($replicas as $replica) {
+            $objectPath = $replica->getRawOriginal('object_path') ?? $this->filename;
             if (! $replica->s3->isS3()) {
-                $download = $this->streamedDownload($replica->s3);
+                $download = $this->streamedDownload($replica->s3, $objectPath);
                 if ($download) {
                     return $download;
                 }
@@ -90,7 +91,7 @@ trait HasS3Replicas
             }
 
             return redirect()->away($replica->s3->filesystem()->temporaryUrl(
-                $replica->getRawOriginal('object_path') ?? $this->filename,
+                $objectPath,
                 now()->addMinutes(FileDownloadStorageService::LINK_TTL_MINUTES),
                 ['ResponseContentDisposition' => FileDownloadStorageService::contentDisposition(basename($this->filename))],
             ));
@@ -103,9 +104,9 @@ trait HasS3Replicas
      * A download through Coolify, or null when the storage is unreachable or has no such file. The response sends
      * only the size that the storage reported, so the browser sees a cut-off download as failed.
      */
-    private function streamedDownload(S3Storage $storage): ?StreamedResponse
+    private function streamedDownload(S3Storage $storage, string $objectPath): ?StreamedResponse
     {
-        $path = (new WhitespacePathNormalizer)->normalizePath($this->filename);
+        $path = (new WhitespacePathNormalizer)->normalizePath($objectPath);
 
         try {
             $disk = $storage->filesystem();
@@ -126,7 +127,7 @@ trait HasS3Replicas
             } finally {
                 fclose($output);
             }
-        }, basename($path), ['Content-Type' => 'application/octet-stream', 'Content-Length' => (string) $size]);
+        }, basename($this->filename), ['Content-Type' => 'application/octet-stream', 'Content-Length' => (string) $size]);
     }
 
     /**

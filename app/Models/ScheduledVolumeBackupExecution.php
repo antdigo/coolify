@@ -21,6 +21,7 @@ class ScheduledVolumeBackupExecution extends BaseModel
         'scheduled_volume_backup_id',
         'backup_mode',
         'archive_period',
+        'archive_streamed',
         'archive_base_id',
         'snapshot_id',
         'source_incomplete',
@@ -48,6 +49,7 @@ class ScheduledVolumeBackupExecution extends BaseModel
     {
         return [
             'source_incomplete' => 'boolean',
+            'archive_streamed' => 'boolean',
             'local_repository' => 'boolean',
             'local_prune_pending' => 'boolean',
             'archive_base_id' => 'integer',
@@ -62,6 +64,12 @@ class ScheduledVolumeBackupExecution extends BaseModel
             'recovery_last_attempt_at' => 'datetime',
             'recovery_needs_attention' => 'boolean',
         ];
+    }
+
+    public function usesArchiveStreamReceipt(): bool
+    {
+        // Before the flag was stored, only streamed archives had a replica-specific object path.
+        return $this->archive_streamed ?? $this->s3Replicas()->whereNotNull('object_path')->exists();
     }
 
     public function archiveBase(): BelongsTo

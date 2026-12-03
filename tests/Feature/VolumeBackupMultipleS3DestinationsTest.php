@@ -191,6 +191,35 @@ it('uses independent object keys for two storage records pointing at the same bu
     expect($execution->s3Download($backup->team_id, $first->id)?->getTargetUrl())->toBe('https://s3.amazonaws.com/healthy-copy');
 });
 
+it('cleans only the failed object when staged destinations share a bucket', function () {
+    [$backup, $first, $second] = createMultiDestinationVolumeBackup();
+    $second->update(['bucket' => $first->bucket, 'endpoint' => $first->endpoint]);
+    $disk = fakeMultiDestinationS3Disks();
+    $attempts = 0;
+    fakeRemoteProcesses([
+        '*du -b*' => '128',
+        '*mc cp*' => function () use (&$attempts) {
+            return ++$attempts === 1 ? '' : Process::result(errorOutput: 'access denied', exitCode: 1);
+        },
+        '*' => '',
+    ]);
+
+    (new VolumeBackupJob($backup))->handle();
+
+    $execution = ScheduledVolumeBackupExecution::query()->sole();
+    $live = $execution->s3Replicas()->where('s3_storage_id', $first->id)->sole();
+    $failed = $execution->s3Replicas()->where('s3_storage_id', $second->id)->sole();
+    expect($live->object_path)->toBeString()->not->toBe($failed->object_path)
+        ->and($failed->object_path)->toBeString()
+        ->and($live->s3_uploaded)->toBeTrue()
+        ->and($failed->s3_storage_deleted)->toBeTrue();
+    foreach ([$live, $failed] as $copy) {
+        Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), 'mc cp')
+            && str_contains(remoteProcessScript($process), $copy->object_path));
+    }
+    $disk->shouldHaveReceived('delete')->once()->with([$failed->object_path]);
+});
+
 it('can reapply the object path migration after retaining stored paths on rollback', function () {
     [$backup, $first] = createMultiDestinationVolumeBackup();
     $execution = $backup->executions()->create();
