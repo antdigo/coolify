@@ -37,7 +37,7 @@ trait HasS3Replicas
                     throw new \RuntimeException('The S3 storage used by an existing backup is unavailable.');
                 }
                 if (filled($this->filename)) {
-                    deleteBackupsS3($this->filename, $replica->s3);
+                    deleteBackupsS3($replica->getRawOriginal('object_path') ?? $this->filename, $replica->s3);
                 }
                 $replica->update(['s3_storage_deleted' => true]);
             }
@@ -89,9 +89,8 @@ trait HasS3Replicas
                 continue;
             }
 
-            // The upload copies the file to "<bucket><backup directory>/", so the object key is the local file path.
             return redirect()->away($replica->s3->filesystem()->temporaryUrl(
-                $this->filename,
+                $replica->getRawOriginal('object_path') ?? $this->filename,
                 now()->addMinutes(FileDownloadStorageService::LINK_TTL_MINUTES),
                 ['ResponseContentDisposition' => FileDownloadStorageService::contentDisposition(basename($this->filename))],
             ));

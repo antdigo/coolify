@@ -321,7 +321,7 @@ class VolumeBackupRecoveryJob implements ShouldBeEncrypted, ShouldBeUnique, Shou
         foreach ($replicas as $replica) {
             try {
                 if ($replica->s3) {
-                    deleteBackupsS3($execution->filename, $replica->s3);
+                    deleteBackupsS3($replica->object_path ?? $execution->filename, $replica->s3);
                 }
                 $replica->update(['s3_storage_deleted' => true]);
             } catch (Throwable $exception) {

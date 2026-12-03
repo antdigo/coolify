@@ -165,7 +165,7 @@ class PruneVolumeBackups
     private function deleteArchives(?Server $server, ?VolumeBackupS3Replica $replica, Collection $copies, bool $explicit): void
     {
         $executions = $copies->pluck('execution');
-        $filenames = $executions->pluck('filename')->filter()->values()->all();
+        $filenames = $copies->map(fn (array $copy) => $copy['replica']?->object_path ?? $copy['execution']->filename)->filter()->values()->all();
         if (! $replica) {
             if ($filenames !== []) {
                 deleteBackupsLocally($filenames, $server ?? throw new RuntimeException('The server is unavailable, so local backup archives cannot be deleted.'), throwError: true);

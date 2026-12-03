@@ -136,11 +136,6 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
             'uuid' => $this->archiveExecutionUuid,
             's3_storage_id' => $destinations->first()?->id,
         ]);
-        foreach ($destinations as $s3) {
-            $this->execution->s3Replicas()->create(['s3_storage_id' => $s3->id]);
-        }
-        BackupCreated::dispatch($team->id);
-
         // The cURL fallback needs a known file size before it can upload.
         $streamToS3 = $this->backup->disable_local_backup && $destinations->isNotEmpty()
             && $destinations->every(fn (S3Storage $storage) => $storage->isS3() && ! $storage->usesCurlTransfer());
@@ -148,6 +143,17 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         $archiveName = str($this->backup->targetType())->lower().'-'.str($this->backup->targetName())->slug().'-'.Carbon::now()->timestamp;
         $backupLocation = $backupDirectory.'/'.$archiveName.($streamToMultiple ? '-'.$this->execution->uuid : '').'.tar.gz';
         $this->execution->update(['filename' => $backupLocation]);
+        $streamPaths = [];
+        foreach ($destinations as $s3) {
+            $replica = ['s3_storage_id' => $s3->id];
+            if ($streamToMultiple) {
+                // Storage aliases may address the same bucket, so each copy needs its own key.
+                $streamPaths[$s3->id] = $backupDirectory.'/'.$archiveName.'-'.$this->execution->uuid.'-'.$s3->id.'.tar.gz';
+                $replica['object_path'] = $streamPaths[$s3->id];
+            }
+            $this->execution->s3Replicas()->create($replica);
+        }
+        BackupCreated::dispatch($team->id);
 
         try {
             $source = $this->backup->sourcePath();
@@ -166,7 +172,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                     $this->execution->update(['local_storage_deleted' => true]);
                     if ($streamToMultiple) {
                         $this->startStreamHelper($verifySourceCommand, $source, $containerName, $image, $server, expiresIn: max(1, $deadline - time() + 10));
-                        $archiveCommand = $this->streamToMultipleS3Command($destinations, $archiveScript, $backupLocation, $containerName, $image, $server, $deadline);
+                        $archiveCommand = $this->streamToMultipleS3Command($destinations, $archiveScript, $streamPaths, $containerName, $image, $server, $deadline);
                     } else {
                         $streamS3 = $destinations->first();
                         $streamS3->testConnection(shouldSave: true);
@@ -821,7 +827,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
         );
     }
 
-    private function streamToMultipleS3Command(Collection $destinations, string $archive, string $location, string $container, string $image, Server $server, int $deadline): string
+    private function streamToMultipleS3Command(Collection $destinations, string $archive, array $locations, string $container, string $image, Server $server, int $deadline): string
     {
         $uploads = [];
         foreach ($destinations as $storage) {
@@ -840,7 +846,7 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                 $this->setMinioClientAlias($server, $container, $storage, $resolve, $alias, $storage->minioClientEnvOptions(), min(15, $remaining));
 
                 $bucket = escapeshellarg($alias.'/'.$storage->bucket);
-                $object = escapeshellarg($alias.'/'.$storage->bucket.$location);
+                $object = escapeshellarg($alias.'/'.$storage->bucket.$locations[$storage->id]);
                 $env = 'export MC_REGION='.escapeshellarg($storage->region ?: 'us-east-1').'; '
                     .($storage->skip_tls_verification ? 'export MC_INSECURE=true; ' : '');
                 $retention = instant_remote_process([
@@ -848,9 +854,14 @@ class VolumeBackupJob implements ShouldBeEncrypted, ShouldQueue
                         .' mc retention info --default --json'.$resolve.' '.$bucket,
                 ], $server, throwError: false, timeout: 5, disableMultiplexing: true, maxAttempts: 1);
                 $checksum = str_contains((string) $retention, '"enabled":"Enabled"') ? S3Storage::MINIO_CLIENT_CHECKSUM_OPTION : '';
+                $reportedSize = escapeshellarg('s/^ *\([0-9][0-9]*\) bytes -> .*/\1/p');
+                $statSize = escapeshellarg('s/.*"size":\([0-9][0-9]*\).*/\1/p');
                 $uploads[$storage->id] = $env.'set -o pipefail; '
-                    .'mc pipe'.$resolve.$checksum.' '.$object.' >/dev/null 2>&1 || cat >/dev/null; '
-                    .'mc stat --json'.$resolve.' '.$object.' | sed -n '.escapeshellarg('s/.*"size":\([0-9][0-9]*\).*/\1/p');
+                    .'if receipt=$(mc pipe'.$resolve.$checksum.' '.$object.' 2>/dev/null); then '
+                    .'bytes=$(printf "%s\n" "$receipt" | sed -n '.$reportedSize.'); '
+                    .'if [ -n "$bytes" ]; then printf "%s\n" "$bytes"; exit 0; fi; '
+                    .'else cat >/dev/null; fi; '
+                    .'timeout -k 2 10s mc stat --json'.$resolve.' '.$object.' | sed -n '.$statSize;
             } catch (Throwable $exception) {
                 $this->execution->s3Replicas()->where('s3_storage_id', $storage->id)->update([
                     's3_uploaded' => false,

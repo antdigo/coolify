@@ -15,11 +15,24 @@ it('continues delivering the same archive after either recipient stops reading',
     expect($result->getOutput())->toBe("size=2097152\n{$successfulId}=2097152\n");
 })->with([11, 22]);
 
-it('does not publish receipts when the archive producer fails after writing data', function () {
-    $command = BackupArchiveStream::command('printf incomplete; exit 2', [11 => 'wc -c', 22 => 'wc -c']);
+it('does not let uploads commit when the archive producer fails after writing data', function () {
+    $directory = sys_get_temp_dir().'/coolify-stream-test-'.bin2hex(random_bytes(6));
+    mkdir($directory);
+    $first = $directory.'/first';
+    $second = $directory.'/second';
+    $upload = fn (string $location) => 'bytes=$(wc -c); touch '.escapeshellarg($location).'; printf "%s\n" "$bytes"';
+    $command = BackupArchiveStream::command('printf incomplete; exit 2', [11 => $upload($first), 22 => $upload($second)]);
     $process = Process::fromShellCommandline($command, timeout: 10);
 
-    expect($process->run())->toBe(2)->and($process->getOutput())->toBeEmpty();
+    try {
+        expect($process->run())->toBe(2)->and($process->getOutput())->toBeEmpty()
+            ->and(file_exists($first))->toBeFalse()->and(file_exists($second))->toBeFalse();
+    } finally {
+        foreach (glob($directory.'/*') as $file) {
+            unlink($file);
+        }
+        rmdir($directory);
+    }
 });
 
 it('does not count a recipient which acknowledges only a prefix', function () {

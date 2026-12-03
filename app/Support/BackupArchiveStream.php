@@ -8,16 +8,29 @@ final class BackupArchiveStream
     public static function command(string $capture, array $uploads): string
     {
         $script = <<<'BASH'
-            set -euo pipefail
+            set -eo pipefail
             umask 077
             work=$(mktemp -d)
-            trap 'rm -rf "$work"' EXIT
             capture=$1
             shift
             ids=()
             pipes=()
             workers=()
+            keepers=()
+            cleanup() {
+                # Kill the uploader before closing the gate, so it cannot complete a truncated object.
+                for pid in "${workers[@]}" "${keepers[@]}"; do
+                    kill -KILL -- "-$pid" 2>/dev/null || true
+                    wait "$pid" 2>/dev/null || true
+                done
+                rm -rf "$work"
+            }
+            trap cleanup EXIT
+            trap 'exit 143' HUP INT TERM
+            mkfifo "$work/commit" "$work/ready"
+            exec 3<>"$work/commit" 4<>"$work/ready"
 
+            set -m
             while [ "$#" -gt 0 ]; do
                 id=$1
                 upload=$2
@@ -31,14 +44,31 @@ final class BackupArchiveStream
                     cat >/dev/null
                     exit "$status"
                 ) <"$pipe" &
+                workers+=("$!")
+                (
+                    printf '\n' >&4
+                    IFS= read -r signal <&3
+                ) >"$pipe" &
+                keepers+=("$!")
                 ids+=("$id")
                 pipes+=("$pipe")
-                workers+=("$!")
             done
+            set +m
 
-            capture_status=0
-            size=$(sh -c "$capture" | tee "${pipes[@]}" | wc -c) || capture_status=$?
+            # Each keeper holds its upload's stdin open until the producer has succeeded.
+            for pipe in "${pipes[@]}"; do
+                IFS= read -r signal <&4
+            done
+            size=$(sh -c "$capture" | tee "${pipes[@]}" | wc -c)
             size=${size//[[:space:]]/}
+            [ "$size" -gt 0 ]
+            for pid in "${keepers[@]}"; do
+                printf '\n' >&3
+            done
+            for pid in "${keepers[@]}"; do
+                wait "$pid"
+            done
+            keepers=()
             receipts=()
             for index in "${!workers[@]}"; do
                 id=${ids[$index]}
@@ -49,8 +79,8 @@ final class BackupArchiveStream
                     fi
                 fi
             done
+            workers=()
 
-            [ "$capture_status" -eq 0 ] || exit "$capture_status"
             printf 'size=%s\n' "$size"
             for receipt in "${receipts[@]}"; do
                 printf '%s\n' "$receipt"

@@ -18,6 +18,7 @@ class VolumeBackupS3Replica extends Model
         's3_uploaded',
         's3_storage_deleted',
         'message',
+        'object_path',
     ];
 
     protected function casts(): array

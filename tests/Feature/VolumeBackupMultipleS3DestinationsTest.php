@@ -89,7 +89,7 @@ function createMultiDestinationVolumeBackup(array $backupAttributes = []): array
     return [$backup->fresh(), $storages[0], $storages[1], $server];
 }
 
-function fakeMultiDestinationS3Disks(): void
+function fakeMultiDestinationS3Disks(): FilesystemAdapter
 {
     $sshDisk = Storage::fake('ssh-keys');
     $disk = Mockery::mock(FilesystemAdapter::class);
@@ -97,6 +97,8 @@ function fakeMultiDestinationS3Disks(): void
     $disk->shouldReceive('delete')->zeroOrMoreTimes()->andReturnTrue();
     Storage::shouldReceive('disk')->with('ssh-keys')->andReturn($sshDisk);
     Storage::shouldReceive('build')->zeroOrMoreTimes()->andReturn($disk);
+
+    return $disk;
 }
 
 it('sizes the upload parts of a large archive for providers that allow only 1000 parts', function () {
@@ -158,6 +160,31 @@ it('keeps the usable copy when one direct recipient fails', function (bool $firs
         ->and($execution->s3Replicas()->where('s3_storage_id', $failed->id)->sole()->s3_uploaded)->toBeFalse()
         ->and($execution->s3Replicas()->where('s3_storage_id', $survived->id)->sole()->s3_uploaded)->toBeTrue();
 })->with([true, false]);
+
+it('uses independent object keys for two storage records pointing at the same bucket', function () {
+    [$backup, $first, $second] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
+    $second->update(['bucket' => $first->bucket, 'endpoint' => $first->endpoint]);
+    $disk = fakeMultiDestinationS3Disks();
+    fakeRemoteProcesses([
+        '*tee*' => "size=128\n{$first->id}=128",
+        '*' => '',
+    ]);
+
+    (new VolumeBackupJob($backup))->handle();
+
+    $execution = ScheduledVolumeBackupExecution::query()->sole();
+    $live = $execution->s3Replicas()->where('s3_storage_id', $first->id)->sole();
+    $failed = $execution->s3Replicas()->where('s3_storage_id', $second->id)->sole();
+    expect($live->object_path)->toBeString()->not->toBe($failed->object_path)
+        ->and($failed->object_path)->toBeString();
+    Process::assertRan(fn ($process) => str_contains(remoteProcessScript($process), $live->object_path)
+        && str_contains(remoteProcessScript($process), $failed->object_path));
+    $disk->shouldHaveReceived('delete')->with([$failed->object_path])->once();
+
+    $disk->shouldReceive('temporaryUrl')->once()->withArgs(fn (string $path) => $path === $live->object_path)
+        ->andReturn('https://s3.amazonaws.com/healthy-copy');
+    expect($execution->s3Download($backup->team_id, $first->id)?->getTargetUrl())->toBe('https://s3.amazonaws.com/healthy-copy');
+});
 
 it('records a failed execution when no direct recipient completes the archive', function () {
     [$backup] = createMultiDestinationVolumeBackup(['disable_local_backup' => true]);
