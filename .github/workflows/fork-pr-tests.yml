@@ -1,0 +1,51 @@
+name: Fork PR tests
+
+on:
+  pull_request:
+    branches: [next]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-pr-tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  volume-backups:
+    name: Coolify backup regressions
+    if: github.repository == 'antdigo/coolify'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
+        with:
+          php-version: '8.4'
+          extensions: curl, dom, fileinfo, intl, mbstring, pcntl, pdo_pgsql, pdo_sqlite, posix, redis, sockets, sqlite3, zip
+          coverage: none
+          tools: composer:v2
+
+      - name: Install PHP dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+        env:
+          COMPOSER_AUTH: '{"github-oauth":{"github.com":"${{ github.token }}"}}'
+
+      - name: Run backup, API, and server transfer regressions
+        run: |
+          # These tests render Blade without a browser or frontend assets.
+          printf '%s\n' http://127.0.0.1:5173 > public/hot
+          vendor/bin/pest --compact \
+            tests/Feature/VolumeBackupMultipleS3DestinationsTest.php \
+            tests/Feature/Api/VolumeBackupScheduleApiTest.php \
+            tests/Feature/BackupS3DestinationsFormTest.php \
+            tests/Feature/ProjectConfig/StorageBackupsConfigTest.php \
+            tests/Feature/ServiceResourceRoutingTest.php \
+            tests/Unit/IncrementalVolumeBackupTest.php \
+            tests/Unit/ServerTransfer/ServerTransferCoverageTest.php \
+            tests/Unit/ServerTransfer/ServerTransferMigratorTest.php \
+            tests/Unit/ApplicationDeploymentCustomDockerOptionsTest.php
