@@ -71,6 +71,16 @@ it('drops a stalled recipient without losing bytes at a healthy recipient', func
     expect($process->getOutput())->toBe("size=2097152\n{$successfulId}=2097152\n");
 })->with([11, 22]);
 
+it('keeps a slow recipient while it continues reading the archive', function () {
+    $reader = <<<'SH'
+        { i=0; while [ "$i" -lt 32 ]; do dd iflag=fullblock bs=64K count=1 2>/dev/null; sleep 0.07; i=$((i + 1)); done; } | wc -c
+        SH;
+    $command = BackupArchiveStream::command('head -c 2097152 /dev/zero', [11 => $reader, 22 => 'wc -c'], writeTimeout: 1);
+    $result = Process::fromShellCommandline($command, timeout: 12)->mustRun();
+
+    expect($result->getOutput())->toBe("size=2097152\n11=2097152\n22=2097152\n");
+})->skip(! is_readable('/proc/self/fdinfo/0'), 'The backup helper monitors write progress using Linux procfs.');
+
 it('records a healthy upload while another recipient is still committing', function () {
     $directory = sys_get_temp_dir().'/coolify-stream-test-'.bin2hex(random_bytes(6));
     mkdir($directory);

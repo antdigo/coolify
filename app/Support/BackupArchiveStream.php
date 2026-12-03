@@ -70,10 +70,44 @@ final class BackupArchiveStream
             for pipe in "${pipes[@]}"; do
                 IFS= read -r signal <&4
             done
+            write_chunk() {
+                local chunk=$1 pipe=$2 writer watchdog status=0 timeout_command
+                if [ ! -r /proc/self/fdinfo/0 ]; then
+                    timeout_command=$(command -v gtimeout || command -v timeout) || return
+                    "$timeout_command" -k 2 "${write_timeout}s" sh -c 'exec cat <"$1" >"$2"' sh "$chunk" "$pipe"
+                    return
+                fi
+
+                cat <"$chunk" >"$pipe" &
+                writer=$!
+                (
+                    last=0
+                    idle=0
+                    while kill -0 "$writer" 2>/dev/null; do
+                        # The commit pipe has no data until every write has completed.
+                        read -r -t 1 -u 3 || true
+                        read -r _ position 2>/dev/null <"/proc/$writer/fdinfo/0" || position=$last
+                        if [ "$position" -gt "$last" ]; then
+                            last=$position
+                            idle=0
+                        else
+                            idle=$((idle + 1))
+                            if [ "$idle" -ge "$write_timeout" ]; then
+                                kill -KILL "$writer" 2>/dev/null || true
+                                break
+                            fi
+                        fi
+                    done
+                ) &
+                watchdog=$!
+                wait "$writer" 2>/dev/null || status=$?
+                kill "$watchdog" 2>/dev/null || true
+                wait "$watchdog" 2>/dev/null || true
+                return "$status"
+            }
             relay_archive() {
-                local total=0 chunk="$work/chunk" bytes index delivered dd_command timeout_command
+                local total=0 chunk="$work/chunk" bytes index delivered dd_command
                 dd_command=$(command -v gdd || command -v dd) || return
-                timeout_command=$(command -v gtimeout || command -v timeout) || return
                 while :; do
                     "$dd_command" iflag=fullblock bs=8M count=1 of="$chunk" 2>/dev/null || return
                     bytes=$(wc -c <"$chunk")
@@ -83,7 +117,7 @@ final class BackupArchiveStream
                     for index in "${!pipes[@]}"; do
                         [ ! -e "$work/${ids[$index]}.dropped" ] || continue
                         # Cancel a blocked write without closing the healthy recipients' pipes.
-                        if "$timeout_command" -k 2 "${write_timeout}s" sh -c 'exec cat "$1" >"$2"' sh "$chunk" "${pipes[$index]}"; then
+                        if write_chunk "$chunk" "${pipes[$index]}"; then
                             delivered=true
                         else
                             touch "$work/${ids[$index]}.dropped" || return
